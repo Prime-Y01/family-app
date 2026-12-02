@@ -185,8 +185,19 @@ function render(m) {
   }
 
   const el = document.createElement('div');
-  el.className = 'msg ' + (m.role === 'human' ? 'human' : 'member');
+  el.className = 'msg ' + (m.role === 'human' ? 'human'
+    : (m.role === 'summary' ? 'summary' : 'member'));
   const meta = memberMeta[m.member] || {};
+  if (m.role === 'summary') {
+    const b = [(m.ts || '').slice(5), (m.model || ''), (m.tokens || 0) + ' tok'];
+    if (m.ms) b.push(m.ms + 's');
+    el.innerHTML = `<div class="who">🧾 ${esc(m.member || '本轮结论')}</div>
+      <div class="body">${esc(m.text || '')}</div>
+      <div class="meta">${esc(b.join(' · '))}</div>`;
+    logEl.appendChild(el);
+    logEl.scrollTop = logEl.scrollHeight;
+    return;
+  }
   const face = m.role === 'human'
     ? (meUser.avatar ? `<img class="avatar-sm" src="${meUser.avatar}" alt="">` : '')
     : (meta.avatar ? `<img class="avatar-sm" src="${meta.avatar}" alt="">` : '');
@@ -678,6 +689,25 @@ async function openSettings() {
   document.getElementById('s_shell').checked = !!s.shell_enabled;
   document.getElementById('s_shell_timeout').value = s.shell_timeout || 20;
 }
+
+document.getElementById('summaryBtn').addEventListener('click', async () => {
+  const btn = document.getElementById('summaryBtn');
+  const old = btn.textContent;
+  btn.textContent = '提炼中…';
+  btn.disabled = true;
+  try {
+    const r = await fetch('/api/summarize', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ room: currentRoom }),
+    });
+    const j = await r.json();
+    if (!j.ok) alert(j.error || '提炼失败');
+    else poll();
+  } finally {
+    btn.textContent = old;
+    btn.disabled = false;
+  }
+});
 
 document.getElementById('settingsBtn').addEventListener('click', openSettings);
 

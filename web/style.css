@@ -348,6 +348,25 @@ code { background: var(--panel-2); border: 1px solid var(--border); padding: 1px
 .audit-list .bad { color: #c2453f; }
 .bar { height: 6px; border-radius: 4px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); }
 
+/* ---------- 侧栏操作区 ---------- */
+.ops-grid {
+  display: grid; grid-template-columns: 1fr 1fr;
+  gap: 8px; margin-top: 10px;
+}
+.ops-grid .btn-ghost {
+  padding: 8px 6px; font-size: 12px; min-width: 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+/* ---------- 本轮结论 ---------- */
+.msg.summary {
+  border: 1px solid rgba(91,124,250,.35);
+  background: linear-gradient(180deg, rgba(91,124,250,.06), rgba(91,124,250,.02));
+}
+.msg.summary .who { color: var(--accent); font-weight: 650; }
+.msg.summary .body { white-space: pre-wrap; }
+body.dark .msg.summary { background: rgba(91,124,250,.08); border-color: rgba(91,124,250,.4); }
+
 /* ---------- 设置页 / 头像 ---------- */
 .settings-row { display: flex; align-items: flex-end; gap: 14px; }
 .settings-row .grow { flex: 1; }

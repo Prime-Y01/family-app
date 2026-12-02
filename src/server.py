@@ -385,8 +385,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({'error': 'missing'}, 404)
             return
-        if self.path in STATIC:
-            p = os.path.join(WEB, STATIC[self.path])
+        if parsed.path in STATIC:
+            p = os.path.join(WEB, STATIC[parsed.path])
             if os.path.exists(p):
                 with open(p, 'rb') as f:
                     self._send(200, f.read(),
@@ -428,6 +428,55 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'tasks': board.all(), 'open': board.open_count()})
             return
         self._json({'error': 'not found'}, 404)
+
+    def _summarize_round(self, room_name):
+        """让一个便宜成员把最近一轮多个回答提炼成共识/分歧/建议。"""
+        if JOB.get('running'):
+            return {'ok': False, 'error': '还有人在说话，等这一轮结束再提炼'}
+        room = get_room(room_name)
+        msgs = [m for m in room.all()[-14:]
+                if m.get('role') in ('member', 'human', 'link')]
+        answers = [m for m in msgs if m.get('role') == 'member' and m.get('ok')]
+        if len(answers) < 2:
+            return {'ok': False, 'error': '这一轮有效回答不足 2 条，没法比较'}
+        # 挑最便宜的成员当裁判（优先最小的模型）
+        cheap_order = ('deepseek', 'qwen', 'gpt', 'gemini', 'claude', 'grok')
+        pick = MEMBERS[0]
+        for want in cheap_order:
+            found = next((m for m in MEMBERS if m['id'] == want), None)
+            if found:
+                pick = found
+                break
+        lines = []
+        for m in msgs:
+            who = '主人' if m.get('role') == 'human' else m.get('member', '?')
+            text = (m.get('text') or '').replace('\n', ' ')
+            if len(text) > 400:
+                text = text[:400] + '…'
+            lines.append('[%s] %s' % (who, text))
+        prompt = (
+            '下面是同一轮提问里，几个不同的 AI 分别给出的回答。\n'
+            '请提炼成三行，每行不超过 60 字，不要客套：\n'
+            '共识：<大家都同意的>\n'
+            '分歧：<互相矛盾的地方，点出是谁和谁不一致>\n'
+            '建议：<你倾向采信哪一条，为什么>\n\n'
+            + '\n'.join(lines)
+        )
+        t0 = time.time()
+        res = adapters.chat(pick, prompt, 500, 0.4, memory='')
+        if not res.get('ok'):
+            return {'ok': False, 'error': _friendly_error(res.get('error'))}
+        room.append({'role': 'summary', 'member': '本轮结论',
+                     'model': pick['model'],
+                     'text': res['text'], 'tokens': res.get('tokens', 0),
+                     'cache': res.get('cache_hit', 0),
+                     'ms': round(time.time() - t0, 1), 'ok': True})
+        # 结论进记忆：下次它们还记得这一轮吵出了什么
+        one_line = ' '.join(res['text'].split())[:160]
+        for m in MEMBERS:
+            config.append_memory(m['id'], '本轮结论·' + one_line)
+        return {'ok': True, 'text': res['text'],
+                'tokens': res.get('tokens', 0), 'by': pick['name']}
 
     def _save_settings(self, data):
         """改全局参数与主人昵称（只收白名单字段）。"""
@@ -757,6 +806,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/api/backup':
             self._json(self._backup())
+            return
+        if self.path == '/api/summarize':
+            self._json(self._summarize_round(
+                (data.get('room') or 'living').strip() or 'living'))
             return
         if self.path == '/api/settings':
             self._json(self._save_settings(data))
