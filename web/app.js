@@ -473,6 +473,17 @@ document.getElementById('addMemberBtn').addEventListener('click', async () => {
   await ensureConfig();
   openModal('member');
 });
+
+document.getElementById('f_roster').addEventListener('click', async () => {
+  if (!confirm('导入 6 个示例成员？（只有人设和接口地址，没有密钥；模型 ID 可能要根据你的账号改）')) return;
+  const j = await (await fetch('/api/config/roster', { method: 'POST', body: '{}' })).json();
+  if (!j.ok) { alert(j.error || '导入失败'); return; }
+  alert('新增 ' + j.added + ' 个成员，现在共 ' + j.total + ' 个。\n\n' + (j.hint || ''));
+  modal.classList.add('hidden');
+  membersRendered = false;
+  membersEl.innerHTML = '';
+  poll();
+});
 document.getElementById('keysBtn').addEventListener('click', async () => {
   await ensureConfig();
   openModal('keys');

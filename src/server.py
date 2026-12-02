@@ -66,14 +66,17 @@ CTX_BUDGET = 24000      # 上下文总字符预算（超过就从最老的开始
 ENTRY_MAX = 6000        # 单条消息最多带入的字符数
 
 
-def _budget(entries, budget=CTX_BUDGET):
+def _budget(entries, budget=None):
+    if budget is None:
+        budget = int(SETTINGS.get('ctx_budget') or CTX_BUDGET)
+    entry_max = int(SETTINGS.get('ctx_entry_max') or ENTRY_MAX)
     """从最新往老堆，超预算就丢最老的；返回 (列表, 是否截断)。"""
     out, total = [], 0
     for e in reversed(entries):
         text = (e.get('text') or '')
-        if len(text) > ENTRY_MAX:
+        if len(text) > entry_max:
             e = dict(e)
-            e['text'] = text[:ENTRY_MAX] + ' …（过长已截断）'
+            e['text'] = text[:entry_max] + ' …（过长已截断）'
             text = e['text']
         if total + len(text) + 8 > budget and out:
             return list(reversed(out)), True
@@ -160,6 +163,7 @@ def _reply(member, entries, header='', room_name='living'):
             temperature=settings.get('temperature', 0.9),
             memory=config.load_memory_for(member['id'], room_name),
             board=board,
+            max_rounds=int(settings.get('max_tool_rounds') or 6),
         )
     finally:
         _pending_done(member['name'])
@@ -381,6 +385,29 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'tasks': board.all(), 'open': board.open_count()})
             return
         self._json({'error': 'not found'}, 404)
+
+    def _import_roster(self):
+        """导入 config\roster.sample.json 里的示例阵容（不含任何密钥）。"""
+        path = os.path.join(config.CONFIG_DIR, 'roster.sample.json')
+        if not os.path.isfile(path):
+            return {'ok': False, 'error': '找不到样本文件 config\\roster.sample.json'}
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            return {'ok': False, 'error': '读取样例失败：%s' % e}
+        existing = {m.get('id') for m in MEMBERS}
+        added = 0
+        for m in data.get('members') or []:
+            if not m.get('id') or m.get('id') in existing:
+                continue
+            member = {k: v for k, v in m.items() if not k.startswith('_')}
+            config.upsert_member(member)
+            added += 1
+        reload_members()
+        return {'ok': True, 'added': added,
+                'total': len(MEMBERS),
+                'hint': '记得在「🔑 密钥管理」或成员编辑里填上各自的 API Key'}
 
     def _summarize(self, member_id):
         """让成员把自己的流水记忆提炼成长期要点（一次模型调用）。"""
@@ -651,6 +678,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/api/backup':
             self._json(self._backup())
+            return
+        if self.path == '/api/config/roster':
+            self._json(self._import_roster())
             return
         if self.path == '/api/restore':
             self._json(self._restore((data.get('name') or '').strip()))

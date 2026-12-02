@@ -259,6 +259,10 @@ DEFAULTS = {
     'roast_rounds': 2,
     'temperature': 0.9,
     'timeout_seconds': 120,
+    # 上下文预算与工具轮次：想让模型"发挥得更充分"就调大
+    'ctx_budget': 24000,
+    'ctx_entry_max': 6000,
+    'max_tool_rounds': 6,
 }
 
 # 推理模型会先烧思考 token，单独放大额度
