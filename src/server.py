@@ -385,6 +385,19 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({'error': 'missing'}, 404)
             return
+        # 静态资源：白名单后缀，直接从 web/ 读取（图标等）
+        _ext = os.path.splitext(parsed.path)[1].lower()
+        if _ext in ('.png', '.ico', '.svg', '.jpg', '.jpeg', '.webp', '.js', '.css'):
+            _p = os.path.join(WEB, os.path.basename(parsed.path))
+            if os.path.isfile(_p):
+                ctype = {'.png': 'image/png', '.ico': 'image/x-icon',
+                         '.svg': 'image/svg+xml', '.jpg': 'image/jpeg',
+                         '.jpeg': 'image/jpeg', '.webp': 'image/webp',
+                         '.js': 'application/javascript; charset=utf-8',
+                         '.css': 'text/css; charset=utf-8'}[_ext]
+                with open(_p, 'rb') as fh:
+                    self._send(200, fh.read(), ctype)
+                return
         if parsed.path in STATIC:
             p = os.path.join(WEB, STATIC[parsed.path])
             if os.path.exists(p):

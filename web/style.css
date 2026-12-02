@@ -108,9 +108,10 @@ body {
   width: 40px; height: 40px; flex: none;
   display: grid; place-items: center; font-size: 20px;
   border-radius: 12px;
-  background: linear-gradient(140deg, var(--brand-from), var(--brand-to));
-  border: 1px solid var(--brand-border);
-  box-shadow: var(--shadow-soft);
+  background: #fff;
+  border: 1px solid var(--border);
+  box-shadow: 0 2px 8px rgba(24,32,58,.10);
+  overflow: hidden;
 }
 .brand-title { font-size: 17px; font-weight: 700; letter-spacing: .5px; }
 .brand-sub { font-size: 11px; color: var(--text-faint); }
@@ -412,3 +413,6 @@ body.dark .msg.summary { background: rgba(91,124,250,.08); border-color: rgba(91
 }
 .avatar-preview img { width: 100%; height: 100%; object-fit: cover; }
 .file-btn { cursor: pointer; padding: 6px 10px; font-size: 12px; }
+
+.brand-logo img { width: 100%; height: 100%; object-fit: contain; }
+.avatar-icon { width: 100%; height: 100%; object-fit: contain; border-radius: 50%; padding: 3px; box-sizing: border-box; }
