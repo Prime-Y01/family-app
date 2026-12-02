@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>家庭 · Family</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🏠</text></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside id="sidebar">
+  <div class="brand">
+    <div class="brand-logo">🏠</div>
+    <div class="brand-text">
+      <div class="brand-title">家庭</div>
+      <div class="brand-sub">六位成员 · 本地沙箱</div>
+    </div>
+  </div>
+
+  <div class="section-label">房间</div>
+  <div id="members"></div>
+
+  <div class="section-label">操作</div>
+  <div id="status" class="status">空闲</div>
+  <button id="roastBtn" class="btn-primary">🔥 开一场锐评</button>
+  <div id="roastBox" class="hidden">
+    <textarea id="roastTopic" rows="3"
+      placeholder="锐评题目，例如：谁最适合当家里技术顾问"></textarea>
+    <button id="roastGo" class="btn-accent">开始 · 两轮</button>
+  </div>
+  <button id="clearBtn" class="btn-ghost">🧹 清空本房间</button>
+  <button id="addMemberBtn" class="btn-ghost">＋ 添加成员</button>
+  <button id="keysBtn" class="btn-ghost">🔑 密钥管理</button>
+  <button id="opsBtn" class="btn-ghost">📊 运维</button>
+  <button id="tasksBtn" class="btn-ghost">📋 任务板</button>
+  <div id="cost" class="cost">本房间累计 0 tokens</div>
+</aside>
+
+<div id="modal" class="modal hidden">
+  <div class="modal-card">
+    <div class="modal-head">
+      <span id="modalTitle">添加成员</span>
+      <button id="modalClose" class="btn-ghost">✕</button>
+    </div>
+
+    <div class="modal-body" id="memberForm">
+      <label>供应商模板
+        <select id="f_preset"></select>
+      </label>
+      <div class="grid2">
+        <label>ID（英文，唯一）<input id="f_id" placeholder="mymodel"></label>
+        <label>显示名<input id="f_name" placeholder="小助手"></label>
+      </div>
+      <label>Base URL<input id="f_base" placeholder="https://api.example.com/v1"></label>
+      <div class="grid2">
+        <label>模型 ID<input id="f_model" placeholder="gpt-4o-mini"></label>
+        <label>备用模型（逗号分隔）<input id="f_fallback" placeholder="可选"></label>
+      </div>
+      <label>API Key（只存本机 keys.json）<input id="f_key" type="password" placeholder="sk-..."></label>
+      <div class="grid2">
+        <label>风格一句话<input id="f_style" placeholder="简洁直接"></label>
+        <label>头像 emoji<input id="f_emoji" placeholder="🤖"></label>
+      </div>
+      <label class="row"><input type="checkbox" id="f_vision"> 支持看图（视觉模型）</label>
+      <div class="modal-foot">
+        <button id="f_delete" class="btn-ghost hidden">删除这个成员</button>
+        <button id="f_save" class="btn-accent">保存</button>
+      </div>
+      <div id="f_hint" class="dim"></div>
+    </div>
+
+    <div class="modal-body hidden" id="opsForm">
+      <div>
+        <div class="ops-h">成本 / 用量</div>
+        <div id="statsBox" class="dim">统计中…</div>
+      </div>
+      <div>
+        <div class="ops-h">最近工具调用（审计）</div>
+        <div id="auditBox" class="audit-list dim">读取中…</div>
+      </div>
+      <div>
+        <div class="ops-h">备份</div>
+        <div class="dim" style="margin-bottom:8px">打包 config 与 data（含成员配置、密钥、记忆、聊天记录）</div>
+        <button id="backupBtn" class="btn-accent">立即备份</button>
+        <div id="backupBox" class="dim" style="margin-top:8px"></div>
+      </div>
+    </div>
+
+    <div class="modal-body hidden" id="tasksForm">
+      <div class="dim" style="margin-bottom:6px">
+        成员也能看到这张板：他们用 task_claim 认领，撞文件会收到警告。
+      </div>
+      <div id="taskList" class="audit-list" style="max-height:260px"></div>
+      <div class="grid2" style="margin-top:10px">
+        <label>新任务标题<input id="t_title" placeholder="例如：修音频 NRE"></label>
+        <label>涉及文件（逗号分隔，可空）<input id="t_files" placeholder="D:\...\Sfx.cs"></label>
+      </div>
+      <div class="modal-foot">
+        <button id="t_add" class="btn-accent">添加到任务板</button>
+      </div>
+    </div>
+
+    <div class="modal-body hidden" id="keysForm">
+      <p class="dim" style="margin-bottom:10px">
+        密钥只存本机 <code>config\keys.json</code>，不会写进成员配置，也不会上传。
+        成员配置里只引用「密钥名」。
+      </p>
+      <label>密钥名<input id="k_env" placeholder="MY_PROVIDER_API_KEY"></label>
+      <label>值<input id="k_value" type="password" placeholder="sk-...（留空表示删除）"></label>
+      <div class="modal-foot">
+        <button id="k_save" class="btn-accent">保存密钥</button>
+      </div>
+      <div id="k_list" class="dim"></div>
+    </div>
+  </div>
+</div>
+
+<main>
+  <header id="roombar">
+    <div class="room-main">
+      <div id="roomTitle">客厅</div>
+      <div id="roomFaces" class="faces"></div>
+    </div>
+    <div class="room-actions">
+      <button id="themeBtn" class="btn-ghost" title="切换深浅色">🌙 深色</button>
+      <button id="memBtn" class="btn-ghost hidden">🧠 记忆</button>
+      <button id="backBtn" class="btn-ghost hidden">← 返回客厅</button>
+    </div>
+  </header>
+  <div id="memPanel" class="hidden">
+    <div style="margin-bottom:8px">
+      <button id="memSumBtn" class="btn-ghost">🧠 整理成要点</button>
+      <span class="dim" style="margin-left:8px">让她把自己的流水记忆提炼成长期要点（一次模型调用）</span>
+    </div>
+    <pre id="memText"></pre>
+  </div>
+  <div id="log"></div>
+  <div id="composer">
+    <input id="msg" placeholder="跟家里人说话…（@大小姐 可以单独找她）" autocomplete="off">
+    <button id="send">发送</button>
+  </div>
+</main>
+<script src="app.js"></script>
+</body>
+</html>

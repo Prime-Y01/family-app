@@ -1,0 +1,762 @@
+# -*- coding: utf-8 -*-
+"""server：本地 HTTP 服务。客厅 + 锐评房。纯标准库。"""
+import json
+import os
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+# 嵌入式 Python 是隔离模式，需要手动把脚本目录加进 sys.path
+_HERE = os.path.dirname(os.path.abspath(__file__))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import adapters
+import config
+import room as room_mod
+import acl as acl_mod
+import tasks as tasks_mod
+
+MEMBERS = config.load_members()
+SETTINGS = config.load_settings()
+gateway = acl_mod.Gateway()
+board = tasks_mod.TaskBoard()
+
+
+def reload_members():
+    """改配置后刷新内存里的成员表（不重启服务）。"""
+    global MEMBERS, SETTINGS
+    MEMBERS = config.load_members()
+    SETTINGS = config.load_settings()
+    return MEMBERS
+
+_ROOMS = {}
+
+
+def get_room(name):
+    """按名字取房间（客厅 living / 私聊 dm-<成员id>）。"""
+    if name not in _ROOMS:
+        _ROOMS[name] = room_mod.Room(name)
+    return _ROOMS[name]
+
+
+living = get_room('living')
+
+JOB = {'running': False, 'label': '', 'pending': []}
+PENDING_LOCK = threading.Lock()
+
+
+def _pending_add(names):
+    with PENDING_LOCK:
+        JOB['pending'] = list(names)
+
+
+def _pending_done(name):
+    with PENDING_LOCK:
+        if name in JOB['pending']:
+            JOB['pending'].remove(name)
+        left = len(JOB['pending'])
+        JOB['label'] = ('还差 %d 位：%s' % (left, '、'.join(JOB['pending']))
+                        if left else '收尾')
+
+
+CTX_BUDGET = 24000      # 上下文总字符预算（超过就从最老的开始丢）
+ENTRY_MAX = 6000        # 单条消息最多带入的字符数
+
+
+def _budget(entries, budget=CTX_BUDGET):
+    """从最新往老堆，超预算就丢最老的；返回 (列表, 是否截断)。"""
+    out, total = [], 0
+    for e in reversed(entries):
+        text = (e.get('text') or '')
+        if len(text) > ENTRY_MAX:
+            e = dict(e)
+            e['text'] = text[:ENTRY_MAX] + ' …（过长已截断）'
+            text = e['text']
+        if total + len(text) + 8 > budget and out:
+            return list(reversed(out)), True
+        out.append(e)
+        total += len(text) + 8
+    return list(reversed(out)), False
+
+
+def _context(entries, header=''):
+    entries, cut = _budget(entries)
+    lines = []
+    for e in entries:
+        if e.get('role') == 'link':
+            lines.append('[链接内容] ' + (e.get('text') or '').replace('\n', ' '))
+            continue
+        who = '主人' if e.get('role') == 'human' else e.get('member', '?')
+        text = (e.get('text') or '').replace('\n', ' ')
+        lines.append('[%s]: %s' % (who, text))
+    ctx = '【家庭客厅 · 最近的对话】\n'
+    if cut:
+        ctx += '（更早的对话已省略）\n'
+    ctx += '\n'.join(lines) + '\n\n'
+    if header:
+        ctx += header + '\n'
+    ctx += '现在轮到你发言。第一人称、口语，150 字以内，别复读。'
+    return ctx
+
+
+URL_RE = None
+
+
+def _extract_urls(text):
+    global URL_RE
+    if URL_RE is None:
+        import re
+        URL_RE = re.compile(r'https?://[^\s<>"\'）)】]+')
+    return URL_RE.findall(text or '')
+
+
+def _fetch_links(room, text):
+    """把主人消息里的网址抓成文本，放进房间供全员看到。最多 2 个。"""
+    urls = _extract_urls(text)[:2]
+    for u in urls:
+        try:
+            info = acl_mod.bilibili_info(u)
+            if info is None:
+                info = gateway.fetch_url('主人·自动抓取', u)
+            room.append({'role': 'link', 'member': '链接',
+                         'text': info[:4000], 'tokens': 0, 'url': u})
+        except Exception as e:
+            room.append({'role': 'link', 'member': '链接',
+                         'text': '抓取失败：%s' % str(e)[:120], 'tokens': 0,
+                         'url': u})
+
+
+def _friendly_error(err):
+    """把一坨 JSON 错误压成一句话，界面别显示原始报文。"""
+    err = err or '未知错误'
+    import re
+    m = re.search(r'HTTP\s*(\d{3})', err)
+    if m:
+        code = m.group(1)
+        if code.startswith('5'):
+            return '通道 %s（上游暂时不可用，稍后重试）' % code
+        if code == '401' or code == '403':
+            return '鉴权失败（%s）' % code
+        if code == '404':
+            return '这个分组没有这个模型（404）'
+        return '请求失败（%s）' % code
+    if 'timeout' in err.lower() or 'timed out' in err.lower():
+        return '请求超时'
+    return err[:80]
+
+
+def _reply(member, entries, header='', room_name='living'):
+    settings = SETTINGS
+    t0 = time.time()
+    try:
+        res = adapters.chat_tools(
+            member,
+            _context(entries, header),
+            config.member_max_tokens(member, settings),
+            gateway,
+            temperature=settings.get('temperature', 0.9),
+            memory=config.load_memory_for(member['id'], room_name),
+            board=board,
+        )
+    finally:
+        _pending_done(member['name'])
+    elapsed = time.time() - t0
+    used = res.get('model_used') or member['model']
+    note = ''
+    if res.get('fallback_from'):
+        note = '%s 挂了，已切到 %s' % (res['fallback_from'], used)
+    get_room(room_name).append({
+        'role': 'member',
+        'member': member['name'],
+        'model': used,
+        'text': res['text'] if res['ok'] else '（调用失败：%s）' % _friendly_error(res['error']),
+        'tokens': res.get('tokens', 0),
+        'cache': res.get('cache_hit', 0),
+        'ms': round(elapsed, 1),
+        'note': note,
+        'ok': res['ok'],
+        'tools': res.get('events') or [],
+    })
+    # 记忆：只在真正接上时记录，避免记忆里堆"没接上"
+    if res['ok'] and res['text']:
+        scope = 'dm' if room_name.startswith('dm-') else 'public'
+        config.append_memory(member['id'], '我: ' + res['text'], scope=scope)
+
+
+def job_say(text, member_id, room_name='living'):
+    room = get_room(room_name)
+    JOB['running'] = True
+    JOB['label'] = '私聊' if room_name.startswith('dm-') else '客厅 · 全员回复'
+    try:
+        room.append({'role': 'human', 'member': '主人', 'text': text, 'tokens': 0})
+        # 自动抓取消息里的网址（B站走 API 拿标题/简介，其余抓正文）
+        if _extract_urls(text):
+            _fetch_links(room, text)
+        if member_id is None:
+            # 全员回复模式下，跳过"只在被点名时说话"的成员（省钱 + 符合人设）
+            targets = [m for m in MEMBERS if not m.get('only_when_mentioned')]
+        else:
+            targets = [m for m in MEMBERS if m['id'] == member_id]
+        if not targets:
+            targets = list(MEMBERS)  # 兜底：别出现没人回应的情况
+        # 记忆：记下主人说了什么（只记给参与者）
+        where = '私聊' if room_name.startswith('dm-') else '客厅'
+        scope = 'dm' if room_name.startswith('dm-') else 'public'
+        for m in targets:
+            config.append_memory(m['id'], '%s·主人: %s' % (where, text),
+                                 scope=scope)
+
+        # 并行请求：谁先想完谁先冒出来；上下文取同一份快照，保证公平
+        snapshot = room.tail(16)
+        _pending_add([m['name'] for m in targets])
+        JOB['label'] = '还差 %d 位：%s' % (
+            len(targets), '、'.join(m['name'] for m in targets))
+
+        def work(item):
+            idx, m = item
+            try:
+                time.sleep(idx * 0.5)   # 错峰：别六发齐射，像人一样稍微错开
+                _reply(m, snapshot, room_name=room_name)
+            except Exception as e:
+                _pending_done(m['name'])
+                room.append({'role': 'member', 'member': m['name'],
+                             'text': '（出错：%s）' % str(e)[:120],
+                             'tokens': 0, 'ok': False})
+
+        with ThreadPoolExecutor(max_workers=max(1, len(targets))) as pool:
+            list(pool.map(work, list(enumerate(targets))))
+    finally:
+        JOB['running'] = False
+        JOB['label'] = ''
+        _pending_add([])
+
+
+def job_roast(topic):
+    JOB['running'] = True
+    JOB['label'] = '锐评进行中'
+    try:
+        living.append({'role': 'human', 'member': '主人',
+                       'text': '【锐评】题目：' + topic, 'tokens': 0})
+        for m in MEMBERS:
+            config.append_memory(m['id'], '锐评题目: ' + topic)
+        r1 = '【锐评 · 第一轮】题目：「%s」。请直接给结论，150 字以内。' % topic
+        _pending_add([m['name'] for m in MEMBERS])
+        JOB['label'] = '第一轮 · 还差 %d 位' % len(MEMBERS)
+        snap1 = living.tail(16)
+
+        def round_one(m):
+            try:
+                _reply(m, snap1, r1)
+            except Exception as e:
+                _pending_done(m['name'])
+                living.append({'role': 'member', 'member': m['name'],
+                               'text': '（出错：%s）' % str(e)[:120],
+                               'tokens': 0, 'ok': False})
+
+        with ThreadPoolExecutor(max_workers=len(MEMBERS)) as pool:
+            list(pool.map(round_one, MEMBERS))
+
+        r2 = ('【锐评 · 第二轮】请锐评上面其他成员的发言：'
+              '谁在糊弄、谁最离谱、谁最靠谱。点名说，别客气，100 字以内。')
+        _pending_add([m['name'] for m in MEMBERS])
+        JOB['label'] = '第二轮 · 还差 %d 位' % len(MEMBERS)
+        snap2 = living.tail(16)
+
+        def round_two(m):
+            try:
+                _reply(m, snap2, r2)
+            except Exception as e:
+                _pending_done(m['name'])
+                living.append({'role': 'member', 'member': m['name'],
+                               'text': '（出错：%s）' % str(e)[:120],
+                               'tokens': 0, 'ok': False})
+
+        with ThreadPoolExecutor(max_workers=len(MEMBERS)) as pool:
+            list(pool.map(round_two, MEMBERS))
+    finally:
+        JOB['running'] = False
+        JOB['label'] = ''
+
+
+def _spawn(fn, *args):
+    t = threading.Thread(target=fn, args=args, daemon=True)
+    t.start()
+
+
+WEB = os.path.join(config.FAMILY, 'web')
+AVATARS = os.path.join(config.CONFIG_DIR, 'avatars')
+STATIC = {'/': 'index.html', '/index.html': 'index.html',
+          '/app.js': 'app.js', '/style.css': 'style.css'}
+
+AVATAR_EXTS = ('.png', '.jpg', '.jpeg', '.webp', '.gif')
+AVATAR_CTYPES = {'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg',
+                 'webp': 'image/webp', 'gif': 'image/gif'}
+
+
+def avatar_of(member_id):
+    """找该成员的头像文件，返回 URL 或 None。"""
+    for ext in AVATAR_EXTS:
+        if os.path.isfile(os.path.join(AVATARS, member_id + ext)):
+            return '/avatars/' + member_id + ext
+    return None
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'Family/0.1'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype='application/json; charset=utf-8'):
+        if isinstance(body, str):
+            body = body.encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def do_GET(self):
+        from urllib.parse import urlparse, parse_qs
+        parsed = urlparse(self.path)
+        query = parse_qs(parsed.query)
+        if parsed.path.startswith('/avatars/'):
+            name = os.path.basename(parsed.path)
+            p = os.path.join(AVATARS, name)
+            ext = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+            if os.path.isfile(p) and ext in AVATAR_CTYPES:
+                with open(p, 'rb') as f:
+                    self._send(200, f.read(), ctype=AVATAR_CTYPES[ext])
+                return
+            self._json({'error': 'missing'}, 404)
+            return
+        if self.path in STATIC:
+            p = os.path.join(WEB, STATIC[self.path])
+            if os.path.exists(p):
+                with open(p, 'rb') as f:
+                    self._send(200, f.read(),
+                               ctype='text/html' if p.endswith('.html') else
+                                     'application/javascript' if p.endswith('.js') else
+                                     'text/css')
+                return
+            self._json({'error': 'missing'}, 404)
+            return
+        if self.path.startswith('/api/memory') or parsed.path == '/api/memory':
+            member_id = (query.get('member') or [''])[0]
+            hit = next((m for m in MEMBERS if m['id'] == member_id), None)
+            if not hit:
+                self._json({'error': 'no member'}, 404)
+                return
+            self._json({'member': hit['name'],
+                        'text': config.load_memory(member_id, max_chars=4000)})
+            return
+        if self.path == '/api/state' or parsed.path == '/api/state':
+            room_name = (query.get('room') or ['living'])[0]
+            self._json(self._state(room_name))
+            return
+        if parsed.path == '/api/config':
+            self._json(self._config())
+            return
+        if parsed.path == '/api/stats':
+            self._json(self._stats())
+            return
+        if parsed.path == '/api/audit':
+            self._json(self._audit())
+            return
+        if parsed.path == '/api/backup':
+            self._json(self._backup())
+            return
+        if parsed.path == '/api/backups':
+            self._json(self._backups())
+            return
+        if parsed.path == '/api/tasks':
+            self._json({'tasks': board.all(), 'open': board.open_count()})
+            return
+        self._json({'error': 'not found'}, 404)
+
+    def _summarize(self, member_id):
+        """让成员把自己的流水记忆提炼成长期要点（一次模型调用）。"""
+        hit = next((m for m in MEMBERS if m['id'] == member_id), None)
+        if not hit:
+            return {'ok': False, 'error': '没有这个成员'}
+        raw = config.load_memory(member_id, max_chars=4000, scope='public')
+        dm = config.load_memory(member_id, max_chars=2000, scope='dm')
+        if not raw and not dm:
+            return {'ok': False, 'error': '这个成员还没有记忆可整理'}
+        prompt = (
+            '下面是你自己最近的对话记录（可能很碎）。请提炼出最多 6 条'
+            '值得长期记住的要点：主人的偏好、约定、结论、重要事实。\n'
+            '只输出要点，每条以「- 」开头，一行一条，不要解释、不要客套。\n\n'
+            + (('【公共】\n' + raw) if raw else '')
+            + (('\n【私聊】\n' + dm) if dm else '')
+        )
+        res = adapters.chat(hit, prompt, 500, 0.5, memory='')
+        if not res.get('ok'):
+            return {'ok': False, 'error': _friendly_error(res.get('error'))}
+        text = (res.get('text') or '').strip()
+        lines = [x.strip() for x in text.splitlines() if x.strip()]
+        added = 0
+        for line in lines:
+            if not line.startswith('-'):
+                line = '- ' + line.lstrip('·•*0123456789.、 ')
+            line = line[2:].strip()
+            if line:
+                config.append_point(member_id, line)
+                added += 1
+        return {'ok': True, 'added': added,
+                'points': config.load_points(member_id, 2000),
+                'tokens': res.get('tokens', 0)}
+
+    def _backups(self):
+        root = os.path.join(config.FAMILY, 'backups')
+        rows = []
+        if os.path.isdir(root):
+            for name in sorted(os.listdir(root), reverse=True):
+                if not name.lower().endswith('.zip'):
+                    continue
+                full = os.path.join(root, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                rows.append({'name': name,
+                             'size_kb': round(st.st_size / 1024),
+                             'time': time.strftime(
+                                 '%Y-%m-%d %H:%M', time.localtime(st.st_mtime))})
+        return {'backups': rows[:30]}
+
+    def _restore(self, name):
+        """把 backups 里的某个 zip 恢复到 config/ 与 data/（先自动备份当前状态）。"""
+        import shutil
+        import zipfile
+        if not name or os.sep in name or '/' in name or not name.endswith('.zip'):
+            return {'ok': False, 'error': '备份文件名不合法'}
+        root = config.FAMILY
+        src = os.path.join(root, 'backups', name)
+        if not os.path.isfile(src):
+            return {'ok': False, 'error': '备份不存在：' + name}
+        if JOB.get('running'):
+            return {'ok': False, 'error': '还有任务在跑，稍后再恢复'}
+
+        # 先给当前状态留一手
+        self._backup()
+
+        tmp = os.path.join(config.DATA_DIR, '_restore_tmp')
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp, exist_ok=True)
+        try:
+            with zipfile.ZipFile(src) as z:
+                for info in z.infolist():
+                    rel = info.filename.replace('\\', '/')
+                    if rel.startswith('/') or '..' in rel.split('/'):
+                        continue
+                    if not (rel.startswith('config/') or rel.startswith('data/')):
+                        continue
+                    z.extract(info, tmp)
+        except Exception as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            return {'ok': False, 'error': '解压失败：%s' % str(e)[:160]}
+
+        if not os.path.exists(os.path.join(tmp, 'config', 'members.json')):
+            shutil.rmtree(tmp, ignore_errors=True)
+            return {'ok': False, 'error': '这个备份里没有 config\\members.json，不像是有效的家庭备份'}
+
+        restored = 0
+        for sub in ('config', 'data'):
+            src_dir = os.path.join(tmp, sub)
+            if not os.path.isdir(src_dir):
+                continue
+            for dirpath, _, names in os.walk(src_dir):
+                rel_dir = os.path.relpath(dirpath, tmp)
+                if '_restore_tmp' in rel_dir or 'webview2' in rel_dir:
+                    continue
+                dst_dir = os.path.join(root, rel_dir)
+                os.makedirs(dst_dir, exist_ok=True)
+                for n in names:
+                    try:
+                        shutil.copy2(os.path.join(dirpath, n),
+                                     os.path.join(dst_dir, n))
+                        restored += 1
+                    except OSError:
+                        pass
+        shutil.rmtree(tmp, ignore_errors=True)
+        reload_members()
+        return {'ok': True, 'files': restored, 'from': name}
+
+    def _stats(self):
+        """按成员/按天统计 token 用量（扫房间记录，不额外调用模型）。"""
+        rooms_dir = os.path.join(config.DATA_DIR, 'rooms')
+        by_member, by_day, total = {}, {}, 0
+        files = []
+        if os.path.isdir(rooms_dir):
+            files = [os.path.join(rooms_dir, f) for f in os.listdir(rooms_dir)
+                     if f.endswith('.jsonl')]
+        for path in files:
+            try:
+                with open(path, encoding='utf-8') as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            e = json.loads(line)
+                        except ValueError:
+                            continue
+                        if e.get('role') != 'member':
+                            continue
+                        tok = e.get('tokens') or 0
+                        name = e.get('member') or '?'
+                        day = (e.get('ts') or '')[:10] or '?'
+                        by_member[name] = by_member.get(name, 0) + tok
+                        by_day[day] = by_day.get(day, 0) + tok
+                        total += tok
+            except OSError:
+                continue
+        top = sorted(by_member.items(), key=lambda kv: -kv[1])
+        days = sorted(by_day.items())[-14:]
+        return {'total_tokens': total, 'by_member': top, 'by_day': days,
+                'rooms': len(files)}
+
+    def _audit(self):
+        path = os.path.join(config.DATA_DIR, 'audit', 'gateway.log')
+        rows = []
+        if os.path.exists(path):
+            try:
+                with open(path, encoding='utf-8') as f:
+                    lines = f.readlines()[-300:]
+                for line in reversed(lines):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rows.append(json.loads(line))
+                    except ValueError:
+                        pass
+                    if len(rows) >= 120:
+                        break
+            except OSError:
+                pass
+        return {'rows': rows}
+
+    def _backup(self):
+        import zipfile
+        root = config.FAMILY
+        out_dir = os.path.join(root, 'backups')
+        os.makedirs(out_dir, exist_ok=True)
+        stamp = time.strftime('%Y%m%d_%H%M%S')
+        target = os.path.join(out_dir, 'family_%s.zip' % stamp)
+        skip_dirs = ('webview2', 'backups', '.venv', '__pycache__')
+        skipped = 0
+        try:
+            with zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as z:
+                for sub in ('config', 'data'):
+                    base = os.path.join(root, sub)
+                    for dirpath, dirs, names in os.walk(base):
+                        dirs[:] = [d for d in dirs if d not in skip_dirs]
+                        for n in names:
+                            full = os.path.join(dirpath, n)
+                            rel = os.path.relpath(full, root)
+                            try:
+                                z.write(full, rel)
+                            except (PermissionError, OSError):
+                                skipped += 1
+        except Exception as e:
+            return {'ok': False, 'error': str(e)[:200]}
+        return {'ok': True, 'file': target, 'skipped': skipped,
+                'size_kb': round(os.path.getsize(target) / 1024)}
+
+    def _config(self):
+        keys = config.load_keys()
+        members = []
+        for m in MEMBERS:
+            m2 = {k: v for k, v in m.items()}
+            m2['key_set'] = bool(config.load_credential(m.get('key_env')))
+            members.append(m2)
+        return {
+            'members': members,
+            'presets': config.PROVIDER_PRESETS,
+            'keys': sorted(keys.keys()),
+            'settings': {k: v for k, v in SETTINGS.items()
+                         if not str(k).startswith('acl_')},
+        }
+
+    def do_POST(self):
+        try:
+            n = int(self.headers.get('Content-Length', 0))
+            raw = self.rfile.read(n) if n else b'{}'
+            data = json.loads(raw.decode('utf-8'))
+        except Exception:
+            data = {}
+        if self.path == '/api/say':
+            text = (data.get('text') or '').strip()
+            room_name = (data.get('room') or 'living').strip() or 'living'
+            if room_name.startswith('dm-'):
+                # 私聊：房间名就决定了对象
+                target = room_name[3:]
+                hit = next((m for m in MEMBERS if m['id'] == target), None)
+                if not hit:
+                    self._json({'ok': False, 'error': '没有这个成员'}, 404)
+                    return
+                member_id = hit['id']
+                if not text:
+                    self._json({'ok': False, 'error': '空消息'}, 400)
+                    return
+                body = (text, member_id, room_name)
+            else:
+                member_id = None
+                if text.startswith('@'):
+                    parts = text[1:].split(None, 1)
+                    name, rest = parts[0], (parts[1] if len(parts) > 1 else '')
+                    hit = next((m for m in MEMBERS
+                                if m['name'] == name or m.get('alias') == name), None)
+                    if hit:
+                        member_id = hit['id']
+                        text = rest
+                if not text and not member_id:
+                    self._json({'ok': False, 'error': '空消息'}, 400)
+                    return
+                body = (text, member_id, room_name)
+            if JOB['running']:
+                self._json({'ok': False, 'error': '上一场还在进行中，稍等'}, 409)
+                return
+            _spawn(job_say, *body)
+            self._json({'ok': True})
+            return
+        if self.path == '/api/roast':
+            topic = (data.get('topic') or '').strip()
+            if not topic:
+                self._json({'ok': False, 'error': '题目不能为空'}, 400)
+                return
+            if JOB['running']:
+                self._json({'ok': False, 'error': '上一场还在进行中，稍等'}, 409)
+                return
+            _spawn(job_roast, topic)
+            self._json({'ok': True})
+            return
+        if self.path == '/api/clear':
+            if JOB['running']:
+                self._json({'ok': False, 'error': '还在进行中，稍等'}, 409)
+                return
+            room_name = (data.get('room') or 'living').strip() or 'living'
+            arc = get_room(room_name).clear()
+            self._json({'ok': True, 'archived': arc})
+            return
+        if self.path == '/api/backup':
+            self._json(self._backup())
+            return
+        if self.path == '/api/restore':
+            self._json(self._restore((data.get('name') or '').strip()))
+            return
+        if self.path == '/api/memory/summarize':
+            self._json(self._summarize(data.get('id') or ''))
+            return
+        if self.path == '/api/tasks/add':
+            title = (data.get('title') or '').strip()
+            if not title:
+                self._json({'ok': False, 'error': '标题不能为空'}, 400)
+                return
+            files = data.get('files') or ''
+            if isinstance(files, str):
+                files = [x.strip() for x in files.replace(';', ',').split(',')]
+            tid = board.add(title, data.get('detail') or '', files, owner='')
+            self._json({'ok': True, 'id': tid})
+            return
+        if self.path == '/api/tasks/complete':
+            self._json({'ok': True,
+                        'msg': board.complete(data.get('id'), '主人',
+                                              force=True)})
+            return
+        if self.path == '/api/tasks/delete':
+            n = board.remove(data.get('id'))
+            self._json({'ok': bool(n), 'msg': '已删除' if n else '没找到'})
+            return
+        if self.path == '/api/config/member':
+            self._json(self._save_member(data))
+            return
+        if self.path == '/api/config/member/delete':
+            mid = (data.get('id') or '').strip()
+            if not mid:
+                self._json({'ok': False, 'error': '缺 id'}, 400)
+                return
+            left = config.delete_member(mid)
+            reload_members()
+            self._json({'ok': True, 'left': left})
+            return
+        if self.path == '/api/config/key':
+            try:
+                env = config.save_key(data.get('env'), data.get('value') or '')
+            except Exception as e:
+                self._json({'ok': False, 'error': str(e)}, 400)
+                return
+            self._json({'ok': True, 'env': env})
+            return
+        self._json({'error': 'not found'}, 404)
+
+    def _save_member(self, data):
+        mid = (data.get('id') or '').strip().lower()
+        name = (data.get('name') or '').strip()
+        model = (data.get('model') or '').strip()
+        base_url = (data.get('base_url') or '').strip()
+        if not mid or not name or not model or not base_url:
+            return {'ok': False,
+                    'error': 'id / 显示名 / 模型 / base_url 都必须填'}
+        if not mid.replace('-', '').replace('_', '').isalnum():
+            return {'ok': False, 'error': 'id 只能用字母数字和 - _'}
+        if not base_url.startswith(('http://', 'https://')):
+            return {'ok': False, 'error': 'base_url 必须以 http(s):// 开头'}
+        member = {
+            'id': mid,
+            'name': name,
+            'provider': (data.get('provider') or mid).strip(),
+            'base_url': base_url,
+            'key_env': (data.get('key_env') or mid.upper() + '_API_KEY').strip(),
+            'model': model,
+            'fallback': (data.get('fallback') or '').strip(),
+            'style': (data.get('style') or '简洁直接').strip(),
+            'color': (data.get('color') or '#5b7cfa').strip(),
+            'emoji': (data.get('emoji') or '🤖').strip(),
+            'org': (data.get('org') or '').strip(),
+            'founder': (data.get('founder') or '').strip(),
+        }
+        if data.get('vision'):
+            member['vision'] = True
+        if data.get('api_key'):
+            config.save_key(member['key_env'], data['api_key'].strip())
+        created = config.upsert_member(member)
+        reload_members()
+        return {'ok': True, 'created': created, 'member': member}
+
+    def _state(self, room_name='living'):
+        room = get_room(room_name)
+        msgs = room.all()[-200:]
+        return {
+            'room': room_name,
+            'members': [
+                {'id': m['id'], 'name': m['name'], 'model': m['model'],
+                 'color': m.get('color', '#888'), 'emoji': m.get('emoji', ''),
+                 'alias': m.get('alias'), 'avatar': avatar_of(m['id'])}
+                for m in MEMBERS
+            ],
+            'messages': msgs,
+            'job': JOB.copy(),
+            'total_tokens': sum(x.get('tokens', 0) for x in msgs),
+        }
+
+
+def serve(port=8760):
+    config.ensure_dirs()
+    httpd = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    print('家庭已启动: http://127.0.0.1:%d/' % port, flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == '__main__':
+    serve(8760)

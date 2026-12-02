@@ -1,0 +1,13 @@
+{
+  "members": [],
+  "settings": {
+    "max_tokens": 600,
+    "roast_rounds": 2,
+    "temperature": 0.9,
+    "timeout_seconds": 120,
+    "acl_read_roots": "{root}\\work,{root}",
+    "acl_write_roots": "{root}\\work",
+    "net_enabled": true,
+    "acl_deny": "{root}\\config,{root}\\data,{root}\\python"
+  }
+}

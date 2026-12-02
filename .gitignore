@@ -1,0 +1,25 @@
+# 生成物 / 本地数据 —— 不要提交
+config/keys.json
+data/
+backups/
+dist/
+work/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# .NET
+shell/bin/
+shell/obj/
+*.user
+
+# 编辑器 / 系统
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.log
