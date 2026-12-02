@@ -5,9 +5,7 @@
 
 所有数据都在你自己电脑上；API Key 只存在本机 `config/keys.json`，不进代码、不上传。
 
-![界面](docs/screenshot.png)
-
-> 截图待补：本地跑起来后截图放到 `docs/screenshot.png` 即可。
+> 界面截图待补：本地跑起来后截图放到 `docs/screenshot.png`，再把上面这行换成 `![界面](docs/screenshot.png)`。
 
 ---
 
