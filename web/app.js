@@ -355,9 +355,16 @@ const emojiTabs = document.getElementById('emojiTabs');
 const emojiGrid = document.getElementById('emojiGrid');
 const msgInput = document.getElementById('msg');
 
-function paintEmoji() {
-  emojiTabs.innerHTML = Object.keys(EMOJI).map((k) =>
-    `<button data-cat="${esc(k)}" class="${k === emojiCat ? 'on' : ''}">${esc(k)}</button>`).join('');
+function paintEmoji(paintTabs = true) {
+  if (paintTabs) {
+    emojiTabs.innerHTML = Object.keys(EMOJI).map((k) =>
+      `<button data-cat="${esc(k)}" class="${k === emojiCat ? 'on' : ''}">${esc(k)}</button>`).join('');
+  } else {
+    // 只切换高亮，不重建按钮（重建会让被点的按钮脱离 DOM，导致面板误关）
+    emojiTabs.querySelectorAll('button[data-cat]').forEach((b) => {
+      b.classList.toggle('on', b.dataset.cat === emojiCat);
+    });
+  }
   emojiGrid.innerHTML = EMOJI[emojiCat].map((e) =>
     `<button data-emoji="${e}">${e}</button>`).join('');
 }
@@ -373,26 +380,31 @@ function insertEmoji(ch) {
 
 emojiBtn.addEventListener('click', (ev) => {
   ev.stopPropagation();
-  paintEmoji();
+  if (emojiPanel.classList.contains('hidden')) paintEmoji();
   emojiPanel.classList.toggle('hidden');
 });
 
 emojiTabs.addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-cat]');
   if (!b) return;
+  ev.stopPropagation();
+  ev.preventDefault();
   emojiCat = b.dataset.cat;
-  paintEmoji();
+  paintEmoji(false);
 });
 
 emojiGrid.addEventListener('click', (ev) => {
   const b = ev.target.closest('button[data-emoji]');
   if (!b) return;
+  ev.stopPropagation();
   insertEmoji(b.dataset.emoji);
 });
 
 document.addEventListener('click', (ev) => {
   if (emojiPanel.classList.contains('hidden')) return;
-  if (ev.target.closest('#emojiWrap')) return;
+  if (ev.target.closest && ev.target.closest('#emojiWrap')) return;
+  // 点在面板内部的空白处也算"里面"
+  if (emojiPanel.contains(ev.target)) return;
   emojiPanel.classList.add('hidden');
 });
 
