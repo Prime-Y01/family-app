@@ -152,7 +152,7 @@ def _friendly_error(err):
     return err[:80]
 
 
-def _reply(member, entries, header='', room_name='living'):
+def _reply(member, entries, header='', room_name='living', images=None):
     settings = SETTINGS
     t0 = time.time()
     try:
@@ -165,6 +165,7 @@ def _reply(member, entries, header='', room_name='living'):
             memory=config.load_memory_for(member['id'], room_name),
             board=board,
             max_rounds=int(settings.get('max_tool_rounds') or 6),
+            images=images,
         )
     finally:
         _pending_done(member['name'])
@@ -191,12 +192,14 @@ def _reply(member, entries, header='', room_name='living'):
         config.append_memory(member['id'], '我: ' + res['text'], scope=scope)
 
 
-def job_say(text, member_id, room_name='living'):
+def job_say(text, member_id, room_name='living', images=None):
     room = get_room(room_name)
+    images = images or []
     JOB['running'] = True
     JOB['label'] = '私聊' if room_name.startswith('dm-') else '客厅 · 全员回复'
     try:
-        room.append({'role': 'human', 'member': '主人', 'text': text, 'tokens': 0})
+        room.append({'role': 'human', 'member': '主人', 'text': text,
+                     'tokens': 0, 'images': images})
         # 自动抓取消息里的网址（B站走 API 拿标题/简介，其余抓正文）
         if _extract_urls(text):
             _fetch_links(room, text)
@@ -224,7 +227,7 @@ def job_say(text, member_id, room_name='living'):
             idx, m = item
             try:
                 time.sleep(idx * 0.5)   # 错峰：别六发齐射，像人一样稍微错开
-                _reply(m, snapshot, room_name=room_name)
+                _reply(m, snapshot, room_name=room_name, images=images)
             except Exception as e:
                 _pending_done(m['name'])
                 room.append({'role': 'member', 'member': m['name'],
@@ -293,6 +296,7 @@ def _spawn(fn, *args):
 
 WEB = os.path.join(config.FAMILY, 'web')
 AVATARS = os.path.join(config.CONFIG_DIR, 'avatars')
+UPLOADS = os.path.join(config.DATA_DIR, 'uploads')
 STATIC = {'/': 'index.html', '/index.html': 'index.html',
           '/app.js': 'app.js', '/style.css': 'style.css'}
 
@@ -375,6 +379,16 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import urlparse, parse_qs
         parsed = urlparse(self.path)
         query = parse_qs(parsed.query)
+        if parsed.path.startswith('/uploads/'):
+            name = os.path.basename(parsed.path)
+            p = os.path.join(UPLOADS, name)
+            ext = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
+            if os.path.isfile(p) and ext in AVATAR_CTYPES:
+                with open(p, 'rb') as fh:
+                    self._send(200, fh.read(), AVATAR_CTYPES[ext])
+                return
+            self._json({'error': 'not found'}, 404)
+            return
         if parsed.path.startswith('/avatars/'):
             name = os.path.basename(parsed.path)
             p = os.path.join(AVATARS, name)
@@ -740,6 +754,56 @@ class Handler(BaseHTTPRequestHandler):
         return {'ok': True, 'file': target, 'skipped': skipped,
                 'size_kb': round(os.path.getsize(target) / 1024)}
 
+    def _images_to_dataurls(self, urls):
+        """把 /uploads/xxx.png 这类地址读成 data URL；只认本地上传目录里的文件。"""
+        import base64
+        out = []
+        for u in (urls or [])[:4]:
+            name = os.path.basename(str(u))
+            p = os.path.join(UPLOADS, name)
+            if not os.path.isfile(p):
+                continue
+            ext = name.rsplit('.', 1)[-1].lower()
+            ctype = AVATAR_CTYPES.get(ext)
+            if not ctype:
+                continue
+            try:
+                with open(p, 'rb') as fh:
+                    raw = fh.read()
+            except OSError:
+                continue
+            if len(raw) > 8 * 1024 * 1024:
+                continue
+            out.append('data:%s;base64,%s' % (
+                ctype, base64.b64encode(raw).decode()))
+        return out
+
+    def _upload_image(self, data):
+        """收一张图（data URL），存到 data/uploads/，返回可引用的 URL。"""
+        import base64
+        url = (data.get('data') or '')
+        if not isinstance(url, str) or ',' not in url or 'image/' not in url:
+            return {'ok': False, 'error': '只支持图片（data URL）'}
+        try:
+            raw = base64.b64decode(url.split(',', 1)[1])
+        except Exception:
+            return {'ok': False, 'error': '图片解码失败'}
+        if len(raw) > 8 * 1024 * 1024:
+            return {'ok': False, 'error': '图片太大（上限 8 MB）'}
+        ext = 'png'
+        head = url.split(',', 1)[0].lower()
+        if 'jpeg' in head or 'jpg' in head:
+            ext = 'jpg'
+        elif 'webp' in head:
+            ext = 'webp'
+        elif 'gif' in head:
+            ext = 'gif'
+        os.makedirs(UPLOADS, exist_ok=True)
+        name = time.strftime('%Y%m%d_%H%M%S') + '_' + str(int(time.time() * 1000) % 1000) + '.' + ext
+        with open(os.path.join(UPLOADS, name), 'wb') as f:
+            f.write(raw)
+        return {'ok': True, 'url': '/uploads/' + name, 'kb': round(len(raw) / 1024)}
+
     def _config(self):
         keys = config.load_keys()
         members = []
@@ -763,9 +827,13 @@ class Handler(BaseHTTPRequestHandler):
             data = json.loads(raw.decode('utf-8'))
         except Exception:
             data = {}
+        if self.path == '/api/upload':
+            self._json(self._upload_image(data))
+            return
         if self.path == '/api/say':
             text = (data.get('text') or '').strip()
             room_name = (data.get('room') or 'living').strip() or 'living'
+            images = self._images_to_dataurls(data.get('images'))
             if room_name.startswith('dm-'):
                 # 私聊：房间名就决定了对象
                 target = room_name[3:]
@@ -774,10 +842,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({'ok': False, 'error': '没有这个成员'}, 404)
                     return
                 member_id = hit['id']
-                if not text:
+                if not text and not images:
                     self._json({'ok': False, 'error': '空消息'}, 400)
                     return
-                body = (text, member_id, room_name)
+                if not text:
+                    text = '（发了一张图）'
+                body = (text, member_id, room_name, images)
             else:
                 member_id = None
                 if text.startswith('@'):
@@ -788,10 +858,10 @@ class Handler(BaseHTTPRequestHandler):
                     if hit:
                         member_id = hit['id']
                         text = rest
-                if not text and not member_id:
+                if not text and not member_id and not images:
                     self._json({'ok': False, 'error': '空消息'}, 400)
                     return
-                body = (text, member_id, room_name)
+                body = (text, member_id, room_name, images)
             if JOB['running']:
                 self._json({'ok': False, 'error': '上一场还在进行中，稍等'}, 409)
                 return

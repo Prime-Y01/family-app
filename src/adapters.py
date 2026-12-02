@@ -386,10 +386,11 @@ _NO_TOOLS_RUNTIME = set()
 
 
 def chat_tools(member, context_text, max_tokens, gateway,
-               temperature=0.9, max_rounds=6, memory=None, board=None):
+               temperature=0.9, max_rounds=6, memory=None, board=None,
+               images=None):
     """主模型失败时自动切备用模型。返回里带 model_used / fallback_from。"""
     res = _chat_tools_once(member, context_text, max_tokens, gateway,
-                           temperature, max_rounds, memory, board)
+                           temperature, max_rounds, memory, board, images)
     res.setdefault('model_used', member['model'])
     if res.get('ok'):
         return res
@@ -397,7 +398,7 @@ def chat_tools(member, context_text, max_tokens, gateway,
         alt = dict(member)
         alt['model'] = fb
         r2 = _chat_tools_once(alt, context_text, max_tokens, gateway,
-                              temperature, max_rounds, memory, board)
+                              temperature, max_rounds, memory, board, images)
         if r2.get('ok'):
             r2['model_used'] = fb
             r2['fallback_from'] = member['model']
@@ -407,7 +408,8 @@ def chat_tools(member, context_text, max_tokens, gateway,
 
 
 def _chat_tools_once(member, context_text, max_tokens, gateway,
-                     temperature=0.9, max_rounds=6, memory=None, board=None):
+                     temperature=0.9, max_rounds=6, memory=None, board=None,
+                     images=None):
     """单模型带工具的一次发言。"""
     # 已知不支持工具 / 运行时侦测到不支持 → 直接走纯聊天
     if member.get('no_tools') or member['id'] in _NO_TOOLS_RUNTIME:
@@ -436,10 +438,21 @@ def _chat_tools_once(member, context_text, max_tokens, gateway,
         '\n'.join('- ' + r for r in roots if r) + '\n'
     if board is not None:
         hint += board.brief()
+    user_content = context_text
+    if images and member.get('vision'):
+        parts = [{'type': 'text', 'text': context_text}]
+        for data_url in images:
+            parts.append({'type': 'image_url',
+                          'image_url': {'url': data_url}})
+        user_content = parts
+    elif images:
+        hint_note = '\n\n（主人这条消息带了图片，但你看不了图，' \
+                    '只能说你看不到，别猜图里是什么）'
+        user_content = context_text + hint_note
     messages = [
         {'role': 'system',
          'content': config.build_system_prompt(member, memory, hint, shell=shell_on)},
-        {'role': 'user', 'content': context_text},
+        {'role': 'user', 'content': user_content},
     ]
     tokens = 0
     cache_hit = 0

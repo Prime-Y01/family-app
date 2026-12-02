@@ -1,3 +1,4 @@
+let hashApplied = false;
 /* 家庭 · Family —— 前端逻辑（无依赖） */
 let lastSeq = 0;
 let busy = false;
@@ -212,6 +213,10 @@ function render(m) {
   const bodyHtml = bodyText
     ? `<div class="body">${esc(bodyText)}</div>`
     : '<div class="body dim">（这一轮没说出话）</div>';
+  const shotsHtml = (m.images && m.images.length)
+    ? '<div class="shots">' + m.images.map((u) =>
+        `<img src="${esc(u)}" alt="" loading="lazy">`).join('') + '</div>'
+    : '';
   const bits = [(m.ts || '').slice(5), (m.tokens || 0) + ' tok'];
   if (m.ms) bits.push(m.ms + 's');
   if (m.cache) bits.push('缓存 ' + m.cache);
@@ -219,6 +224,7 @@ function render(m) {
   el.innerHTML =
     `<div class="who" style="color:${m.role === 'human' ? '#dbe6ff' : color}">${face}${esc(who)}</div>
      ${toolHtml}
+     ${shotsHtml}
      ${bodyHtml}
      <div class="meta">${esc(bits.join(' · '))}</div>`;
   logEl.appendChild(el);
@@ -254,6 +260,16 @@ async function poll() {
     const s = await r.json();
     if (s.user) meUser = s.user;
   if (!membersRendered && s.members) buildSidebar(s.members);
+  // 支持 #dm-<id> 直接进房（分享链接/截图用）
+  if (!hashApplied && location.hash.startsWith('#dm-')) {
+    hashApplied = true;
+    const id = location.hash.slice(4);
+    const m = (s.members || []).find((x) => x.id === id);
+    if (m) {
+      switchRoom('dm-' + id, m.name, m);
+      return;   // 已经切走了，别再用旧房间的数据渲染
+    }
+  }
 
     const pend = (s.job && s.job.pending) ? s.job.pending : [];
     for (const m of s.messages || []) {
@@ -297,12 +313,67 @@ async function post(path, body) {
 
 function send() {
   const text = msgEl.value.trim();
-  if (!text || busy) return;
+  if ((!text && !pendingImages.length) || busy) return;
+  const payload = { text, room: currentRoom };
+  if (pendingImages.length) payload.images = pendingImages.map((x) => x.url);
   msgEl.value = '';
-  post('/api/say', { text, room: currentRoom });
+  clearImages();
+  post('/api/say', payload);
 }
 
 sendBtn.addEventListener('click', send);
+
+/* ---------- 发图片 ---------- */
+const attachBtn = document.getElementById('attachBtn');
+const attachInput = document.getElementById('attachInput');
+const attachStrip = document.getElementById('attachStrip');
+let pendingImages = [];
+
+function clearImages() {
+  pendingImages = [];
+  renderStrip();
+}
+
+function renderStrip() {
+  if (!pendingImages.length) {
+    attachStrip.classList.add('hidden');
+    attachStrip.innerHTML = '';
+    return;
+  }
+  attachStrip.classList.remove('hidden');
+  attachStrip.innerHTML = pendingImages.map((im, i) =>
+    `<div class="thumb"><img src="${im.url}" alt="">
+       <button data-rm="${i}" title="移除">✕</button></div>`).join('');
+  attachStrip.querySelectorAll('[data-rm]').forEach((b) => {
+    b.addEventListener('click', () => {
+      pendingImages.splice(Number(b.dataset.rm), 1);
+      renderStrip();
+    });
+  });
+}
+
+attachBtn.addEventListener('click', () => attachInput.click());
+
+attachInput.addEventListener('change', async () => {
+  const files = Array.from(attachInput.files || []).slice(0, 4 - pendingImages.length);
+  attachInput.value = '';
+  for (const f of files) {
+    if (f.size > 8 * 1024 * 1024) { alert('图片太大（上限 8 MB）：' + f.name); continue; }
+    const data = await new Promise((res) => {
+      const fr = new FileReader();
+      fr.onload = () => res(fr.result);
+      fr.readAsDataURL(f);
+    });
+    const r = await fetch('/api/upload', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ data }),
+    });
+    const j = await r.json();
+    if (!j.ok) { alert(j.error || '上传失败'); continue; }
+    pendingImages.push({ url: j.url, name: f.name });
+  }
+  renderStrip();
+});
 msgEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
 });
