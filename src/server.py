@@ -133,6 +133,14 @@ def _fetch_links(room, text):
                          'url': u})
 
 
+def _split_csv(v):
+    if not v:
+        return []
+    if isinstance(v, (list, tuple)):
+        return [str(x) for x in v]
+    return [x.strip() for x in str(v).split(',') if x.strip()]
+
+
 def _friendly_error(err):
     """把一坨 JSON 错误压成一句话，界面别显示原始报文。"""
     err = err or '未知错误'
@@ -450,6 +458,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/backups':
             self._json(self._backups())
+            return
+        if parsed.path == '/api/requests':
+            self._json({'pending': config.list_requests('pending', 40),
+                        'recent': config.list_requests('all', 12)})
             return
         if parsed.path == '/api/tasks':
             self._json({'tasks': board.all(), 'open': board.open_count()})
@@ -923,6 +935,35 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/api/config/roster':
             self._json(self._import_roster())
+            return
+        if self.path == '/api/requests/decide':
+            rid = data.get('id')
+            action = (data.get('action') or '').strip()
+            item = config.decide_request(rid, action)
+            if not item:
+                self._json({'ok': False, 'error': '没有这条申请'}, 404)
+                return
+            # 永久允许 → 直接写进可写目录
+            if action == 'allow_always':
+                roots = [x for x in _split_csv(SETTINGS.get('acl_write_roots'))]
+                p = item['path']
+                if p and p not in roots:
+                    roots.append(p)
+                    new_settings = dict(SETTINGS)
+                    new_settings['acl_write_roots'] = ','.join(roots)
+                    config.save_members(MEMBERS, new_settings)
+                    reload_members()
+            room = get_room('living')
+            if item['status'] == 'allowed':
+                txt = '【权限】主人批准了 %s 的写入申请（%s）：%s' % (
+                    item['member'],
+                    '仅一次' if item['grant'] == 'once' else '长期', item['path'])
+            else:
+                txt = '【权限】主人拒绝了 %s 的写入申请：%s' % (
+                    item['member'], item['path'])
+            room.append({'role': 'summary', 'member': '权限',
+                         'model': '', 'text': txt, 'tokens': 0, 'ok': True})
+            self._json({'ok': True, 'item': item})
             return
         if self.path == '/api/restore':
             self._json(self._restore((data.get('name') or '').strip()))

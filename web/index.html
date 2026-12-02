@@ -36,6 +36,7 @@
     <button id="tasksBtn" class="btn-ghost">📋 任务板</button>
     <button id="opsBtn" class="btn-ghost">📊 运维</button>
     <button id="keysBtn" class="btn-ghost">🔑 密钥</button>
+    <button id="reqBtn" class="btn-ghost">📥 申请<span id="reqBadge" class="badge hidden">0</span></button>
     <button id="settingsBtn" class="btn-ghost">⚙ 设置</button>
     <button id="clearBtn" class="btn-ghost">🧹 清空</button>
   </div>
@@ -156,6 +157,15 @@
       <div class="modal-foot">
         <button id="s_save" class="btn-accent">保存设置</button>
       </div>
+    </div>
+
+    <div class="modal-body hidden" id="reqForm">
+      <div class="dim" style="margin-bottom:8px">
+        成员被写权限拒绝后，可以提交申请。这里批准或拒绝；「仅一次」只放行这一个路径的一次写入。
+      </div>
+      <div id="reqList" class="audit-list" style="max-height:320px"></div>
+      <div class="ops-h" style="margin-top:10px">最近处理</div>
+      <div id="reqRecent" class="dim" style="font-size:12px"></div>
     </div>
 
     <div class="modal-body hidden" id="keysForm">

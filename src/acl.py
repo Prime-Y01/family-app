@@ -278,6 +278,24 @@ class Gateway:
             out = out[:4000] + '\n…（输出过长已截断）'
         return '退出码 %s\n%s' % (code, out)
 
+    def request_write(self, member, path, reason):
+        """申请写权限：禁地直接回绝，其余进主人审批队列。"""
+        p = _norm(path) if path else ''
+        if not p:
+            return '拒绝：路径为空'
+        for d in self.deny:
+            if p == d or p.startswith(d + os.sep):
+                self.audit(member, 'request_write', p, 'denied', 'deny area')
+                return ('拒绝：%s 属于永久禁区（密钥/配置/数据），'
+                        '不开放申请，也不要用别的方式绕' % path)
+        ok, _p, _why = self.check_write(member, path)
+        if ok:
+            return '这个路径你本来就能写，直接改就行，不用申请'
+        item = config.add_request(member, str(path).strip(), reason)
+        self.audit(member, 'request_write', p, 'pending', 'req #%d' % item['id'])
+        return ('已提交写权限申请 #%d：%s\n理由：%s\n主人在界面上批准后你才能写。'
+                % (item['id'], path, (reason or '（未写理由）')[:120]))
+
     def run_tool(self, member, name, args):
         # 只读工具走 30 秒缓存，避免同一轮里重复读同一个文件
         readonly = ('read_file', 'list_dir', 'search_code', 'read_image')
@@ -302,6 +320,9 @@ class Gateway:
                 out = self.apply_patch(member, args.get('path', ''),
                                        args.get('old_text', ''),
                                        args.get('new_text', ''))
+            elif name == 'request_write':
+                out = self.request_write(member, args.get('path', ''),
+                                         args.get('reason', ''))
             elif name == 'run_command':
                 out = self.run_command(member, args.get('command', ''))
             elif name == 'fetch_url':
@@ -323,6 +344,11 @@ class Gateway:
 
     # ---------- 写文件（Phase 3b） ----------
     def check_write(self, member, path):
+        p0 = _norm(path) if path else ''
+        for ap in config.once_allowed_paths():
+            nap = _norm(ap)
+            if p0 == nap or p0.startswith(nap + os.sep):
+                return True, p0, '一次性授权'
         if not path or not str(path).strip():
             return False, '', '空路径'
         p = _norm(path)
@@ -379,6 +405,7 @@ class Gateway:
         self.audit(member, 'write_file', p, 'ok', note)
         self._remember(p)
         self._cache_clear()
+        config.consume_once(p)
         return '已写入 %s（%s）' % (path, note)
 
     def apply_patch(self, member, path, old_text, new_text):

@@ -370,6 +370,21 @@ TOOL_SCHEMA = [
             },
         },
     },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'request_write',
+            'description': '申请写入某个路径的权限（写入被拒时用；由主人审批）',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'path': {'type': 'string', 'description': '想写的文件路径'},
+                    'reason': {'type': 'string', 'description': '为什么需要写它'},
+                },
+                'required': ['path', 'reason'],
+            },
+        },
+    },
 ]
 TOOL_HINT = (
     '\n【工具】你可以用这些工具干活：\n'

@@ -287,6 +287,7 @@ async function poll() {
       dot.className = 'live' + (pend.includes(name) ? ' on' : '');
     }
 
+    if ((window.__reqTick = (window.__reqTick || 0) + 1) % 8 === 0) loadRequests();
     statusEl.textContent = (s.job && s.job.running)
       ? '⏳ ' + (s.job.label || '工作中')
       : '✓ 空闲';
@@ -898,3 +899,64 @@ bindAvatarUpload({ inputId: 'f_file', clearId: 'f_clear',
 poll();
 setInterval(poll, 1200);
 
+
+/* ---------- 写权限申请 ---------- */
+const reqBtn = document.getElementById('reqBtn');
+const reqBadge = document.getElementById('reqBadge');
+const reqList = document.getElementById('reqList');
+const reqRecent = document.getElementById('reqRecent');
+
+async function loadRequests() {
+  const r = await fetch('/api/requests');
+  const j = await r.json();
+  const pend = j.pending || [];
+  if (pend.length) {
+    reqBadge.textContent = pend.length;
+    reqBadge.classList.remove('hidden');
+  } else {
+    reqBadge.classList.add('hidden');
+  }
+  if (!pend.length) {
+    reqList.innerHTML = '<div class="dim">没有待处理的申请</div>';
+  } else {
+    reqList.innerHTML = pend.map((x) => `
+      <div class="req-item">
+        <div><b>${esc(x.member)}</b> 申请写 <span class="path">${esc(x.path)}</span>
+          <span class="dim">· ${esc(x.ts)}</span></div>
+        <div class="reason">${esc(x.reason || '（没写理由）')}</div>
+        <button class="btn-ghost" data-act="allow_once" data-id="${x.id}">仅一次</button>
+        <button class="btn-ghost" data-act="allow_always" data-id="${x.id}">长期允许</button>
+        <button class="btn-ghost" data-act="deny" data-id="${x.id}">拒绝</button>
+      </div>`).join('');
+    reqList.querySelectorAll('button[data-act]').forEach((b) => {
+      b.addEventListener('click', () => decideRequest(b.dataset.id, b.dataset.act));
+    });
+  }
+  const recent = (j.recent || []).filter((x) => x.status !== 'pending').slice(0, 8);
+  reqRecent.innerHTML = recent.map((x) =>
+    `${esc(x.ts)} · ${esc(x.member)} · ${esc(x.status === 'allowed' ? '已批' : '已拒')}
+     ${esc(x.grant === 'once' ? '（一次）' : '')} ${esc(x.path)}`).join('<br>') || '（暂无）';
+}
+
+async function decideRequest(id, action) {
+  const r = await fetch('/api/requests/decide', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: Number(id), action }),
+  });
+  const j = await r.json();
+  if (!j.ok) { alert(j.error || '操作失败'); return; }
+  loadRequests();
+  if (action === 'allow_always') { membersRendered = false; membersEl.innerHTML = ''; }
+}
+
+reqBtn.addEventListener('click', async () => {
+  modal.classList.remove('hidden');
+  modalTitle.textContent = '写权限申请';
+  memberForm.classList.add('hidden');
+  keysForm.classList.add('hidden');
+  document.getElementById('opsForm').classList.add('hidden');
+  document.getElementById('tasksForm').classList.add('hidden');
+  document.getElementById('settingsForm').classList.add('hidden');
+  document.getElementById('reqForm').classList.remove('hidden');
+  await loadRequests();
+});

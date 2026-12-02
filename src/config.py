@@ -573,3 +573,91 @@ if __name__ == '__main__':
         cred = load_credential(m['key_env'])
         print(' ', m['id'], m['name'], m['model'], 'key=', bool(cred))
     print('settings:', load_settings())
+
+
+# ---------------- 写权限申请 ----------------
+REQUESTS_JSON = os.path.join(CONFIG_DIR, 'requests.json')
+
+
+def _load_requests():
+    if not os.path.exists(REQUESTS_JSON):
+        return {'next_id': 1, 'items': []}
+    try:
+        with open(REQUESTS_JSON, encoding='utf-8') as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {'next_id': 1, 'items': []}
+        data.setdefault('next_id', 1)
+        data.setdefault('items', [])
+        return data
+    except (OSError, ValueError):
+        return {'next_id': 1, 'items': []}
+
+
+def _save_requests(data):
+    tmp = REQUESTS_JSON + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, REQUESTS_JSON)
+
+
+def add_request(member, path, reason):
+    data = _load_requests()
+    rid = data['next_id']
+    data['next_id'] = rid + 1
+    item = {'id': rid, 'member': member, 'path': path,
+            'reason': (reason or '')[:300], 'status': 'pending',
+            'grant': '', 'ts': time.strftime('%Y-%m-%d %H:%M'),
+            'consumed': False}
+    data['items'].append(item)
+    data['items'] = data['items'][-200:]
+    _save_requests(data)
+    return item
+
+
+def list_requests(status='pending', limit=30):
+    items = _load_requests()['items']
+    if status == 'all':
+        return list(reversed(items))[:limit]
+    return list(reversed([x for x in items if x.get('status') == status]))[:limit]
+
+
+def decide_request(rid, action):
+    """action: allow_once / allow_always / deny"""
+    data = _load_requests()
+    item = next((x for x in data['items'] if str(x.get('id')) == str(rid)), None)
+    if not item:
+        return None
+    if action == 'deny':
+        item['status'], item['grant'] = 'denied', ''
+    elif action == 'allow_once':
+        item['status'], item['grant'] = 'allowed', 'once'
+    elif action == 'allow_always':
+        item['status'], item['grant'] = 'allowed', 'always'
+    else:
+        return None
+    item['decided'] = time.strftime('%Y-%m-%d %H:%M')
+    _save_requests(data)
+    return item
+
+
+def once_allowed_paths():
+    """当前仍然有效的一次性授权路径。"""
+    return [x['path'] for x in _load_requests()['items']
+            if x.get('status') == 'allowed'
+            and x.get('grant') == 'once'
+            and not x.get('consumed')]
+
+
+def consume_once(path):
+    data = _load_requests()
+    hit = False
+    for x in data['items']:
+        if (x.get('status') == 'allowed' and x.get('grant') == 'once'
+                and not x.get('consumed') and x.get('path') == path):
+            x['consumed'] = True
+            hit = True
+            break
+    if hit:
+        _save_requests(data)
+    return hit
