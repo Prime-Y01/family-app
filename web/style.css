@@ -303,6 +303,39 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
 #send:hover { filter: brightness(1.06); transform: translateY(-1px); }
 #send:disabled, #roastGo:disabled { opacity: .45; cursor: default; transform: none; }
 
+/* ---------- 表情面板 ---------- */
+#emojiWrap { position: relative; display: flex; flex: none; }
+.emoji-btn {
+  width: 44px; height: 44px; padding: 0; border-radius: 12px;
+  background: var(--panel); border: 1px solid var(--border);
+  box-shadow: var(--shadow-soft); font-size: 18px; line-height: 1;
+  color: var(--text); cursor: pointer; transition: border-color .16s, transform .12s;
+}
+.emoji-btn:hover { border-color: var(--accent); transform: translateY(-1px); }
+#emojiPanel {
+  position: absolute; bottom: 54px; left: 0; z-index: 30;
+  width: 320px; max-width: 80vw;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 14px; box-shadow: 0 18px 44px rgba(20,30,60,.20);
+  padding: 10px;
+}
+#emojiTabs { display: flex; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
+#emojiTabs button {
+  padding: 3px 9px; font-size: 11.5px; border-radius: 8px;
+  background: transparent; color: var(--text-dim); border: 1px solid transparent;
+  cursor: pointer;
+}
+#emojiTabs button.on { background: var(--panel-2); color: var(--accent); border-color: var(--border); }
+#emojiGrid {
+  display: grid; grid-template-columns: repeat(10, 1fr);
+  gap: 2px; max-height: 210px; overflow-y: auto;
+}
+#emojiGrid button {
+  font-size: 19px; line-height: 1; padding: 5px 0; border-radius: 8px;
+  background: transparent; border: none; cursor: pointer; color: var(--text);
+}
+#emojiGrid button:hover { background: var(--panel-2); transform: scale(1.12); }
+
 /* ---------- 弹窗 ---------- */
 .modal {
   position: fixed; inset: 0; z-index: 50;

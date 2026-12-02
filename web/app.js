@@ -333,6 +333,73 @@ document.getElementById('memSumBtn').addEventListener('click', async () => {
 });
 
 roastBtn.addEventListener('click', () => roastBox.classList.toggle('hidden'));
+
+/* ---------- 表情面板 ---------- */
+const EMOJI = {
+  '常用': ['😀', '😄', '😁', '😆', '😅', '😂', '🤣', '😊', '😇', '🙂', '😉', '😍',
+           '🥰', '😘', '😋', '😜', '🤪', '🤨', '🧐', '🤔', '😐', '😑', '😶', '🙄',
+           '😏', '😣', '😥', '😮', '🤐', '😯', '😪', '😫', '🥱', '😴', '😌', '😛',
+           '😔', '🤤', '😒', '😓', '😕', '🙃', '🤑', '😲', '☹️', '🙁', '😖', '😞'],
+  '手势': ['👍', '👎', '👌', '✌️', '🤞', '🤟', '🤘', '👏', '🙌', '🤝', '🙏', '💪',
+           '👋', '🖐️', '✋', '👊', '👀', '🧠', '🫡', '🫠'],
+  '动物': ['🐟', '👑', '🐉', '😈', '🐱', '🌙', '🦊', '🐼', '🐨', '🐯', '🦁', '🐸',
+           '🐙', '🦄', '🐧', '🦉', '🐺', '🐹', '🦋', '🐌'],
+  '符号': ['❤️', '💔', '💯', '✨', '🔥', '💧', '⭐', '🌟', '💫', '⚡', '🎉', '🎊',
+           '🎈', '🧧', '📌', '✅', '❌', '⚠️', '❓', '❗', '💡', '🔍', '📎', '💬'],
+  '食物': ['🍚', '🍜', '🍣', '🍰', '🍵', '☕', '🧋', '🍺', '🍬', '🍉', '🍓', '🥟'],
+};
+let emojiCat = '常用';
+const emojiBtn = document.getElementById('emojiBtn');
+const emojiPanel = document.getElementById('emojiPanel');
+const emojiTabs = document.getElementById('emojiTabs');
+const emojiGrid = document.getElementById('emojiGrid');
+const msgInput = document.getElementById('msg');
+
+function paintEmoji() {
+  emojiTabs.innerHTML = Object.keys(EMOJI).map((k) =>
+    `<button data-cat="${esc(k)}" class="${k === emojiCat ? 'on' : ''}">${esc(k)}</button>`).join('');
+  emojiGrid.innerHTML = EMOJI[emojiCat].map((e) =>
+    `<button data-emoji="${e}">${e}</button>`).join('');
+}
+
+function insertEmoji(ch) {
+  const start = msgInput.selectionStart ?? msgInput.value.length;
+  const end = msgInput.selectionEnd ?? msgInput.value.length;
+  msgInput.value = msgInput.value.slice(0, start) + ch + msgInput.value.slice(end);
+  const pos = start + ch.length;
+  msgInput.setSelectionRange(pos, pos);
+  msgInput.focus();
+}
+
+emojiBtn.addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  paintEmoji();
+  emojiPanel.classList.toggle('hidden');
+});
+
+emojiTabs.addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-cat]');
+  if (!b) return;
+  emojiCat = b.dataset.cat;
+  paintEmoji();
+});
+
+emojiGrid.addEventListener('click', (ev) => {
+  const b = ev.target.closest('button[data-emoji]');
+  if (!b) return;
+  insertEmoji(b.dataset.emoji);
+});
+
+document.addEventListener('click', (ev) => {
+  if (emojiPanel.classList.contains('hidden')) return;
+  if (ev.target.closest('#emojiWrap')) return;
+  emojiPanel.classList.add('hidden');
+});
+
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') emojiPanel.classList.add('hidden');
+});
+
 roastGo.addEventListener('click', () => {
   const topic = roastTopic.value.trim();
   if (!topic || busy) return;
@@ -747,3 +814,4 @@ bindAvatarUpload({ inputId: 'f_file', clearId: 'f_clear',
 
 poll();
 setInterval(poll, 1200);
+
