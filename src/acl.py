@@ -11,6 +11,7 @@ import fnmatch
 import json
 import os
 import shutil
+import subprocess
 import threading
 import time
 
@@ -41,6 +42,10 @@ class Gateway:
         self.read_roots = [_norm(p) for p in self.read_roots_raw]
         self.write_roots = [_norm(p) for p in self.write_roots_raw]
         self.deny = [_norm(p) for p in self.deny_raw]
+        # 命令执行的开关与限制（默认关闭）
+        self.shell_enabled = bool(settings.get('shell_enabled'))
+        self.shell_timeout = min(60, max(5, int(
+            settings.get('shell_timeout') or 20)))
         self.net_enabled = str(settings.get('net_enabled', 'true')).lower() in (
             'true', '1', 'yes')
         self.audit_path = os.path.join(config.DATA_DIR, 'audit', 'gateway.log')
@@ -220,6 +225,59 @@ class Gateway:
             return '没有命中（扫描了 %d 个文件）' % scanned
         return '命中 %d 条：\n%s' % (len(hits), '\n'.join(hits))
 
+    # 明显危险或与"验证代码"无关的命令
+    SHELL_DENY = (
+        'format ', 'diskpart', 'bcdedit', 'shutdown', 'restart-computer',
+        'reg delete', 'reg add', 'regedit', 'net user', 'net localgroup',
+        'takeown', 'icacls', 'cacls', 'runas', 'sc create', 'sc delete',
+        'del /s', 'del /f', 'rd /s', 'rmdir /s', 'rm -rf', 'rm -r',
+        'powershell -enc', 'powershell -encodedcommand', 'invoke-expression',
+        'iex ', 'bitsadmin', 'certutil -urlcache', 'mshta',
+        'curl http', 'curl https', 'wget http', 'wget https',
+        'schtasks', 'wmic', 'vssadmin', 'netsh firewall',
+    )
+
+    def run_command(self, member, command):
+        """在可写目录里执行一条命令（默认关闭，带超时与输出上限）。"""
+        if not self.shell_enabled:
+            self.audit(member, 'run_command', command[:80], 'denied',
+                       'shell disabled')
+            return ('主人没有开启命令执行。你只能用读文件、写文件、搜索这些工具。'
+                    '（主人可在「⚙ 设置」里打开，但请不要主动要求他开）')
+        cmd = (command or '').strip()
+        if not cmd:
+            return '拒绝：命令为空'
+        low = cmd.lower()
+        for bad in self.SHELL_DENY:
+            if bad in low:
+                self.audit(member, 'run_command', cmd[:80], 'denied',
+                           'blocked: %s' % bad.strip())
+                return ('拒绝执行：命令里包含危险操作「%s」。'
+                        '这个工具只用来验证代码，不是拿来改系统的。' % bad.strip())
+        work = self.write_roots_raw[0] if self.write_roots_raw else None
+        if not work or not os.path.isdir(work):
+            return '拒绝：没有可用的工作目录'
+        try:
+            proc = subprocess.run(
+                cmd, shell=True, cwd=work, timeout=self.shell_timeout,
+                capture_output=True, text=True, errors='replace',
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        except subprocess.TimeoutExpired:
+            self.audit(member, 'run_command', cmd[:80], 'timeout', '')
+            return '命令超时（超过 %d 秒），已终止' % self.shell_timeout
+        except Exception as e:
+            self.audit(member, 'run_command', cmd[:80], 'error', str(e)[:120])
+            return '命令执行失败：%s' % e
+        out = ((proc.stdout or '') + (proc.stderr or '')).strip()
+        code = proc.returncode
+        self.audit(member, 'run_command', cmd[:80],
+                   'ok' if code == 0 else 'exit %s' % code, '')
+        if not out:
+            out = '（没有输出）'
+        if len(out) > 4000:
+            out = out[:4000] + '\n…（输出过长已截断）'
+        return '退出码 %s\n%s' % (code, out)
+
     def run_tool(self, member, name, args):
         # 只读工具走 30 秒缓存，避免同一轮里重复读同一个文件
         readonly = ('read_file', 'list_dir', 'search_code', 'read_image')
@@ -244,6 +302,8 @@ class Gateway:
                 out = self.apply_patch(member, args.get('path', ''),
                                        args.get('old_text', ''),
                                        args.get('new_text', ''))
+            elif name == 'run_command':
+                out = self.run_command(member, args.get('command', ''))
             elif name == 'fetch_url':
                 out = self.fetch_url(member, args.get('url', ''))
             elif name == 'web_search':

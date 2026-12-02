@@ -8,6 +8,8 @@
     "ctx_budget": 24000,
     "ctx_entry_max": 6000,
     "max_tool_rounds": 6,
+    "shell_enabled": false,
+    "shell_timeout": 20,
     "acl_read_roots": "{root}\\work,{root}",
     "acl_write_roots": "{root}\\work",
     "net_enabled": true,

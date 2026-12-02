@@ -26,10 +26,11 @@ board = tasks_mod.TaskBoard()
 
 
 def reload_members():
-    """改配置后刷新内存里的成员表（不重启服务）。"""
-    global MEMBERS, SETTINGS
+    """改配置后刷新内存里的成员表与权限网关（不重启服务）。"""
+    global MEMBERS, SETTINGS, gateway
     MEMBERS = config.load_members()
     SETTINGS = config.load_settings()
+    gateway = acl_mod.Gateway()      # 权限目录、命令开关都可能变了
     return MEMBERS
 
 _ROOMS = {}
@@ -433,7 +434,7 @@ class Handler(BaseHTTPRequestHandler):
         global SETTINGS
         allowed = ('max_tokens', 'roast_rounds', 'temperature',
                    'timeout_seconds', 'ctx_budget', 'ctx_entry_max',
-                   'max_tool_rounds', 'acl_read_roots', 'acl_write_roots',
+                   'max_tool_rounds', 'shell_enabled', 'shell_timeout', 'acl_read_roots', 'acl_write_roots',
                    'acl_deny', 'net_enabled')
         settings = dict(SETTINGS)
         for k in allowed:

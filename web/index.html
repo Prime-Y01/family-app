@@ -139,6 +139,14 @@
       <label>可写目录<input id="s_write"></label>
       <label>禁地（命中即拒）<input id="s_deny"></label>
       <label class="row"><input type="checkbox" id="s_net"> 允许联网（搜索/抓网页）</label>
+      <div class="ops-h" style="margin-top:6px">命令执行（默认关闭）</div>
+      <div class="settings-row">
+        <label class="row" style="flex:1"><input type="checkbox" id="s_shell"> 允许成员在 work 目录里执行命令</label>
+        <label style="width:150px">超时（秒）<input id="s_shell_timeout" type="number" min="5" max="60"></label>
+      </div>
+      <div class="dim" style="font-size:11.5px">
+        限制：只能在工作目录执行、单条超时即终止、输出截断 4000 字、危险命令（删盘/改注册表/下载执行）直接拒绝，全部写审计。
+      </div>
 
       <div class="modal-foot">
         <button id="s_save" class="btn-accent">保存设置</button>

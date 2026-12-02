@@ -356,8 +356,21 @@ TOOL_SCHEMA = [
             },
         },
     },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'run_command',
+            'description': '在可写目录里执行一条命令验证结果（默认由主人关闭；只在 work 目录、有超时、输出有上限）',
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'command': {'type': 'string', 'description': '要执行的命令'},
+                },
+                'required': ['command'],
+            },
+        },
+    },
 ]
-
 TOOL_HINT = (
     '\n【工具】你可以用这些工具干活：\n'
     '· read_file / list_dir / search_code —— 读文件、列目录、搜代码（只读）\n'
@@ -413,20 +426,25 @@ def _chat_tools_once(member, context_text, max_tokens, gateway,
     if memory is None:
         memory = config.load_memory(member['id'])
     roots = getattr(gateway, 'read_roots_raw', [])
+    shell_on = bool(getattr(gateway, 'shell_enabled', False))
+    # 命令执行只在主人打开时下发给模型（关着就不给这个工具，免得它反复试）
+    tools = [t for t in TOOL_SCHEMA
+             if t['function']['name'] != 'run_command' or shell_on]
+    if not member.get('vision'):
+        tools = [t for t in tools if t['function']['name'] != 'read_image']
     hint = TOOL_HINT + '\n【被授权的目录（必须用这些绝对路径，不要猜）】\n' + \
         '\n'.join('- ' + r for r in roots if r) + '\n'
     if board is not None:
         hint += board.brief()
     messages = [
         {'role': 'system',
-         'content': config.build_system_prompt(member, memory, hint)},
+         'content': config.build_system_prompt(member, memory, hint, shell=shell_on)},
         {'role': 'user', 'content': context_text},
     ]
     tokens = 0
     cache_hit = 0
     pending_images = []
-    tools = TOOL_SCHEMA if member.get('vision') else [
-        t for t in TOOL_SCHEMA if t['function']['name'] != 'read_image']
+
     for round_no in range(max_rounds):
         payload = {
             'model': member['model'],

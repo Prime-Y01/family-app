@@ -675,6 +675,8 @@ async function openSettings() {
   document.getElementById('s_write').value = s.acl_write_roots || '';
   document.getElementById('s_deny').value = s.acl_deny || '';
   document.getElementById('s_net').checked = s.net_enabled !== false;
+  document.getElementById('s_shell').checked = !!s.shell_enabled;
+  document.getElementById('s_shell_timeout').value = s.shell_timeout || 20;
 }
 
 document.getElementById('settingsBtn').addEventListener('click', openSettings);
@@ -692,6 +694,8 @@ document.getElementById('s_save').addEventListener('click', async () => {
     acl_write_roots: document.getElementById('s_write').value,
     acl_deny: document.getElementById('s_deny').value,
     net_enabled: document.getElementById('s_net').checked,
+    shell_enabled: document.getElementById('s_shell').checked,
+    shell_timeout: document.getElementById('s_shell_timeout').value,
   };
   const r = await fetch('/api/settings', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },

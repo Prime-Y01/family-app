@@ -154,9 +154,15 @@ PERMISSION_CARD = (
     '· 你可以：在授权目录里读文件、列目录、搜代码\n'
     '· 你可以：在授权目录里写文件（覆盖前系统自动备份）\n'
     '· 你可以：抓取网页、联网搜索、读取本地图片\n'
-    '· 你不能：执行命令、删除文件、访问密钥与系统目录\n'
+    '· 你不能：删除文件、访问密钥与系统目录\n'
     '· 越权请求会被网关拒绝并记审计，不要尝试绕过\n'
 )
+
+PERMISSION_SHELL_ON = (
+    '· 你可以：在工作目录里执行命令验证结果'
+    '（有超时，危险命令会被拒绝，全部记审计）\n'
+)
+PERMISSION_SHELL_OFF = '· 你不能：执行命令（主人可以在设置里打开）\n'
 
 
 def _split_kv(s):
@@ -294,6 +300,8 @@ DEFAULTS = {
     'ctx_budget': 24000,
     'ctx_entry_max': 6000,
     'max_tool_rounds': 6,
+    'shell_enabled': False,   # 命令执行：默认关闭，需主人手动打开
+    'shell_timeout': 20,      # 单条命令超时（秒）
 }
 
 # 推理模型会先烧思考 token，单独放大额度
@@ -422,10 +430,11 @@ COMMON_PREFIX = (
 )
 
 
-def build_system_prompt(member, memory='', hint=''):
+def build_system_prompt(member, memory='', hint='', shell=False):
     """顺序：公共前缀 → 工具说明（六只一致） → 个人身份 → 记忆。
 
     前两段对所有成员一字不差，是提示缓存唯一可能命中的部分，所以放最前。
+    shell=True 时把"可执行命令"写进权限卡，否则明确写不能执行。
     """
     name = member.get('name', '')
     model = member.get('model', '')
@@ -434,6 +443,7 @@ def build_system_prompt(member, memory='', hint=''):
     founder = member.get('founder', '')
     return (
         COMMON_PREFIX
+        + (PERMISSION_SHELL_ON if shell else PERMISSION_SHELL_OFF)
         + (hint or '')
         + '\n【你的身份】\n'
         + '你是「%s」—— %s 这个 AI 模型在本空间的形态。\n'
