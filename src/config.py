@@ -21,6 +21,37 @@ CRED_FILE = os.path.join(
 MEMBERS_FILE = os.path.join(CONFIG_DIR, 'members.yaml')
 MEMBERS_JSON = os.path.join(CONFIG_DIR, 'members.json')
 KEYS_JSON = os.path.join(CONFIG_DIR, 'keys.json')
+USER_JSON = os.path.join(CONFIG_DIR, 'user.json')
+
+
+def load_user():
+    """主人的昵称与头像设置。"""
+    data = {}
+    if os.path.exists(USER_JSON):
+        try:
+            with open(USER_JSON, encoding='utf-8') as f:
+                data = json.load(f) or {}
+        except (OSError, ValueError):
+            data = {}
+    return {'name': str(data.get('name') or '主人'),
+            'avatar': data.get('avatar') or None}
+
+
+def save_user(name=None, avatar=None, clear_avatar=False):
+    """改昵称 / 头像标记。avatar 传文件名（如 'me.png'），clear_avatar 清掉。"""
+    data = load_user()
+    if name:
+        data['name'] = name.strip()[:20] or '主人'
+    if clear_avatar:
+        data['avatar'] = None
+    elif avatar:
+        data['avatar'] = avatar
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    tmp = USER_JSON + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, USER_JSON)
+    return data
 
 # 供应商模板：加成员向导用，选一个就自动填 base_url 和 key 名
 PROVIDER_PRESETS = {

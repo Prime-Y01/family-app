@@ -308,6 +308,48 @@ def avatar_of(member_id):
     return None
 
 
+SKILL_UNUSED = None
+
+
+def _user_public():
+    user = config.load_user()
+    av = avatar_of('me')
+    return {'name': user['name'], 'avatar': av}
+
+
+def _save_avatar(who, data_url):
+    """把 data URL 写成 config/avatars/<who>.<ext>（限制 3MB、只收图片）。"""
+    import base64
+    if not isinstance(data_url, str) or ',' not in data_url:
+        return '图片数据不合法'
+    head, b64 = data_url.split(',', 1)
+    if 'image/' not in head:
+        return '只支持图片文件'
+    try:
+        raw = base64.b64decode(b64)
+    except Exception:
+        return '图片解码失败'
+    if len(raw) > 3 * 1024 * 1024:
+        return '图片太大（上限 3 MB）'
+    ext = 'png'
+    if 'jpeg' in head or 'jpg' in head:
+        ext = 'jpg'
+    elif 'webp' in head:
+        ext = 'webp'
+    os.makedirs(AVATARS, exist_ok=True)
+    # 清掉同名的其它扩展名，避免两份并存
+    for old in AVATAR_EXTS:
+        p = os.path.join(AVATARS, who + old)
+        if old != '.' + ext and os.path.isfile(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    with open(os.path.join(AVATARS, who + '.' + ext), 'wb') as f:
+        f.write(raw)
+    return ''
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'Family/0.1'
 
@@ -385,6 +427,41 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'tasks': board.all(), 'open': board.open_count()})
             return
         self._json({'error': 'not found'}, 404)
+
+    def _save_settings(self, data):
+        """改全局参数与主人昵称（只收白名单字段）。"""
+        global SETTINGS
+        allowed = ('max_tokens', 'roast_rounds', 'temperature',
+                   'timeout_seconds', 'ctx_budget', 'ctx_entry_max',
+                   'max_tool_rounds', 'acl_read_roots', 'acl_write_roots',
+                   'acl_deny', 'net_enabled')
+        settings = dict(SETTINGS)
+        for k in allowed:
+            if k not in data:
+                continue
+            v = data[k]
+            if k == 'net_enabled':
+                settings[k] = bool(v)
+                continue
+            if k in ('temperature',):
+                try:
+                    settings[k] = max(0.0, min(2.0, float(v)))
+                except (TypeError, ValueError):
+                    pass
+                continue
+            if k.startswith('acl_'):
+                settings[k] = str(v or '').strip()
+                continue
+            try:
+                settings[k] = max(1, int(v))
+            except (TypeError, ValueError):
+                pass
+        config.save_members(MEMBERS, settings)
+        reload_members()
+        if data.get('user_name'):
+            config.save_user(name=str(data['user_name']))
+        return {'ok': True, 'settings': {
+            k: SETTINGS[k] for k in allowed if k in SETTINGS}}
 
     def _import_roster(self):
         """导入 config\roster.sample.json 里的示例阵容（不含任何密钥）。"""
@@ -606,6 +683,7 @@ class Handler(BaseHTTPRequestHandler):
         for m in MEMBERS:
             m2 = {k: v for k, v in m.items()}
             m2['key_set'] = bool(config.load_credential(m.get('key_env')))
+            m2['avatar'] = avatar_of(m['id'])
             members.append(m2)
         return {
             'members': members,
@@ -678,6 +756,33 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/api/backup':
             self._json(self._backup())
+            return
+        if self.path == '/api/settings':
+            self._json(self._save_settings(data))
+            return
+        if self.path == '/api/avatar':
+            who = (data.get('id') or '').strip()
+            if not who:
+                return self._json({'ok': False, 'error': '缺 id'}, 400)
+            err = _save_avatar(who, data.get('data'))
+            if err:
+                return self._json({'ok': False, 'error': err}, 400)
+            if who == 'me':
+                config.save_user(avatar=who + '.' + 'png')
+            self._json({'ok': True, 'url': avatar_of(who)})
+            return
+        if self.path == '/api/avatar/remove':
+            who = (data.get('id') or '').strip()
+            for ext in AVATAR_EXTS:
+                p = os.path.join(AVATARS, who + ext)
+                if os.path.isfile(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+            if who == 'me':
+                config.save_user(clear_avatar=True)
+            self._json({'ok': True})
             return
         if self.path == '/api/config/roster':
             self._json(self._import_roster())
@@ -777,6 +882,7 @@ class Handler(BaseHTTPRequestHandler):
             ],
             'messages': msgs,
             'job': JOB.copy(),
+            'user': _user_public(),
             'total_tokens': sum(x.get('tokens', 0) for x in msgs),
         }
 

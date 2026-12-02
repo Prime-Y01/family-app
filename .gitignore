@@ -1,5 +1,6 @@
 # 生成物 / 本地数据 —— 不要提交
 config/keys.json
+config/user.json
 data/
 backups/
 dist/

@@ -187,9 +187,10 @@ function render(m) {
   const el = document.createElement('div');
   el.className = 'msg ' + (m.role === 'human' ? 'human' : 'member');
   const meta = memberMeta[m.member] || {};
-  const face = m.role === 'member' && meta.avatar
-    ? `<img class="avatar-sm" src="${meta.avatar}" alt="">` : '';
-  const who = m.role === 'human' ? '你'
+  const face = m.role === 'human'
+    ? (meUser.avatar ? `<img class="avatar-sm" src="${meUser.avatar}" alt="">` : '')
+    : (meta.avatar ? `<img class="avatar-sm" src="${meta.avatar}" alt="">` : '');
+  const who = m.role === 'human' ? (meUser.name || '你')
     : (meta.avatar ? '' : (meta.emoji || '') + ' ') + m.member;
   const color = meta.color || '#8b96a5';
   const toolHtml = (m.tools && m.tools.length)
@@ -240,7 +241,8 @@ async function poll() {
   try {
     const r = await fetch('/api/state?room=' + encodeURIComponent(currentRoom));
     const s = await r.json();
-    if (!membersRendered && s.members) buildSidebar(s.members);
+    if (s.user) meUser = s.user;
+  if (!membersRendered && s.members) buildSidebar(s.members);
 
     const pend = (s.job && s.job.pending) ? s.job.pending : [];
     for (const m of s.messages || []) {
@@ -384,6 +386,9 @@ function fillMemberForm(m) {
   fP.key.value = '';
   fP.key.placeholder = m && m.key_set ? '已保存（留空则不修改）' : 'sk-...';
   fP.del.classList.toggle('hidden', !m);
+  paintFace(document.getElementById('f_face'),
+            m && m.avatar ? m.avatar + '?t=' + Date.now() : null,
+            m ? ((m.emoji || '') || '?') : '?');
   fP.hint.textContent = m ? ('密钥名：' + (m.key_env || '') +
     (m.key_set ? '（已配置）' : '（未配置，填上面的 Key）')) : '';
   fP.id.disabled = !!m;
@@ -599,6 +604,112 @@ document.getElementById('t_add').addEventListener('click', async () => {
   document.getElementById('t_files').value = '';
   loadTasks();
 });
+
+/* ---------- 设置页 / 头像上传 ---------- */
+let meUser = { name: '主人', avatar: null };
+
+function paintFace(el, url, fallbackText) {
+  el.innerHTML = url ? `<img src="${url}" alt="">` : esc(fallbackText || '');
+}
+
+function bindAvatarUpload({ inputId, clearId, previewId, who, onDone }) {
+  const input = document.getElementById(inputId);
+  const clear = document.getElementById(clearId);
+  const preview = document.getElementById(previewId);
+  input.addEventListener('change', () => {
+    const f = input.files && input.files[0];
+    if (!f) return;
+    if (f.size > 3 * 1024 * 1024) { alert('图片太大（上限 3 MB）'); return; }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const wid = typeof who === 'function' ? who() : who;
+      if (!wid) { alert('先填成员 ID'); return; }
+      const r = await fetch('/api/avatar', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: wid, data: reader.result }),
+      });
+      const j = await r.json();
+      if (!j.ok) { alert(j.error || '上传失败'); return; }
+      paintFace(preview, j.url + '?t=' + Date.now(), '');
+      if (onDone) onDone(j.url);
+    };
+    reader.readAsDataURL(f);
+    input.value = '';
+  });
+  clear.addEventListener('click', async () => {
+    const wid = typeof who === 'function' ? who() : who;
+    if (!wid) return;
+    await fetch('/api/avatar/remove', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: wid }),
+    });
+    paintFace(preview, null, '');
+    membersRendered = false;
+    membersEl.innerHTML = '';
+    poll();
+  });
+}
+
+async function openSettings() {
+  modal.classList.remove('hidden');
+  modalTitle.textContent = '设置';
+  memberForm.classList.add('hidden');
+  keysForm.classList.add('hidden');
+  document.getElementById('opsForm').classList.add('hidden');
+  document.getElementById('tasksForm').classList.add('hidden');
+  document.getElementById('settingsForm').classList.remove('hidden');
+
+  const cfg = await (await fetch('/api/config')).json();
+  const s = cfg.settings || {};
+  const user = (await (await fetch('/api/state?room=living')).json()).user || meUser;
+  meUser = user;
+  document.getElementById('s_user_name').value = user.name || '主人';
+  paintFace(document.getElementById('s_user_face'), user.avatar, '你');
+  document.getElementById('s_max_tokens').value = s.max_tokens || 600;
+  document.getElementById('s_tool_rounds').value = s.max_tool_rounds || 6;
+  document.getElementById('s_ctx_budget').value = s.ctx_budget || 24000;
+  document.getElementById('s_ctx_entry').value = s.ctx_entry_max || 6000;
+  document.getElementById('s_temperature').value = s.temperature || 0.9;
+  document.getElementById('s_roast').value = s.roast_rounds || 2;
+  document.getElementById('s_read').value = s.acl_read_roots || '';
+  document.getElementById('s_write').value = s.acl_write_roots || '';
+  document.getElementById('s_deny').value = s.acl_deny || '';
+  document.getElementById('s_net').checked = s.net_enabled !== false;
+}
+
+document.getElementById('settingsBtn').addEventListener('click', openSettings);
+
+document.getElementById('s_save').addEventListener('click', async () => {
+  const body = {
+    user_name: document.getElementById('s_user_name').value.trim(),
+    max_tokens: document.getElementById('s_max_tokens').value,
+    max_tool_rounds: document.getElementById('s_tool_rounds').value,
+    ctx_budget: document.getElementById('s_ctx_budget').value,
+    ctx_entry_max: document.getElementById('s_ctx_entry').value,
+    temperature: document.getElementById('s_temperature').value,
+    roast_rounds: document.getElementById('s_roast').value,
+    acl_read_roots: document.getElementById('s_read').value,
+    acl_write_roots: document.getElementById('s_write').value,
+    acl_deny: document.getElementById('s_deny').value,
+    net_enabled: document.getElementById('s_net').checked,
+  };
+  const r = await fetch('/api/settings', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const j = await r.json();
+  if (!j.ok) { alert(j.error || '保存失败'); return; }
+  alert('设置已保存（权限类改动立即生效）');
+  modal.classList.add('hidden');
+  membersRendered = false;
+  membersEl.innerHTML = '';
+  poll();
+});
+
+bindAvatarUpload({ inputId: 's_user_file', clearId: 's_user_clear',
+                    previewId: 's_user_face', who: 'me' });
+bindAvatarUpload({ inputId: 'f_file', clearId: 'f_clear',
+                    previewId: 'f_face', who: () => editingId });
 
 poll();
 setInterval(poll, 1200);
