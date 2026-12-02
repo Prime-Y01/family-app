@@ -471,6 +471,7 @@ def _chat_tools_once(member, context_text, max_tokens, gateway,
     ]
     tokens = 0
     cache_hit = 0
+    trunc_retry = 0
     pending_images = []
 
     for round_no in range(max_rounds):
@@ -531,6 +532,13 @@ def _chat_tools_once(member, context_text, max_tokens, gateway,
         cache_hit += cache_hit_of(usage)
         msg = resp['choices'][0]['message']
         calls = msg.get('tool_calls') or []
+        finish = (resp['choices'][0] or {}).get('finish_reason') or ''
+        # 被输出预算截断：翻倍预算重试一次/两次，别把半句话当结论
+        if not calls and finish == 'length' and max_tokens < 4000 \
+                and trunc_retry < 2:
+            max_tokens = min(max_tokens * 2, 4000)   # 下一轮重建 payload 时会用新值
+            trunc_retry += 1
+            continue
         if calls:
             messages.append({
                 'role': 'assistant',
@@ -586,6 +594,8 @@ def _chat_tools_once(member, context_text, max_tokens, gateway,
                 pending_images = []
             continue
         text = (msg.get('content') or '').strip()
+        if finish == 'length' and text:
+            text += ' …（回复被长度上限截断）'
         return {'ok': True, 'text': text, 'tokens': tokens,
                 'cache_hit': cache_hit, 'events': events, 'error': ''}
 
