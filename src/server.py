@@ -200,6 +200,39 @@ def _reply(member, entries, header='', room_name='living', images=None):
         config.append_memory(member['id'], '我: ' + res['text'], scope=scope)
 
 
+
+# ---------------- 自动检索（替成员先查一遍） ----------------
+_ASK_WORDS = ('活动', '福利', '免费', '上线', '发布', '是不是', '真的吗',
+              '真假的', '有没有', '什么时候', '请客', '送')
+_ENTITY_WORDS = ('千问', '通义', '阿里', 'deepseek', '深度求索', 'claude',
+                 'anthropic', 'gpt', 'openai', 'grok', 'xai', 'gemini',
+                 '谷歌', '公司', '官方', '产品')
+
+
+def _maybe_autosearch(room, text, room_name):
+    """命中「在问某家公司/产品的事实，且带疑问词」时，搜一次并写入房间。"""
+    if not text or len(text) > 140:
+        return None
+    low = text.lower()
+    if not any(w in low for w in _ASK_WORDS):
+        return None
+    if not any(w in low for w in _ENTITY_WORDS):
+        return None
+    if not SETTINGS.get('net_enabled'):
+        return None
+    try:
+        res = gateway.web_search('system', text.strip()[:80])
+    except Exception:
+        return None
+    if not res or not isinstance(res, str) or len(res.strip()) < 40:
+        return None
+    snippet = res.strip()[:1200]
+    room.append({'role': 'link', 'member': '自动检索',
+                 'url': 'web_search', 'text': snippet,
+                 'tokens': 0, 'ok': True})
+    return snippet
+
+
 def job_say(text, member_id, room_name='living', images=None):
     room = get_room(room_name)
     images = images or []
@@ -208,6 +241,7 @@ def job_say(text, member_id, room_name='living', images=None):
     try:
         room.append({'role': 'human', 'member': '主人', 'text': text,
                      'tokens': 0, 'images': images})
+        _maybe_autosearch(room, text, room_name)
         # 自动抓取消息里的网址（B站走 API 拿标题/简介，其余抓正文）
         if _extract_urls(text):
             _fetch_links(room, text)
