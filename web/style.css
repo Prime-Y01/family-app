@@ -354,10 +354,32 @@ main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
   padding: 0; border-radius: 50%; border: none; cursor: pointer;
   background: rgba(20,24,40,.62); color: #fff; font-size: 11px; line-height: 1;
 }
-.msg .shots { display: flex; gap: 8px; flex-wrap: wrap; margin: 6px 0 4px; }
+.msg .shots { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 6px; }
 .msg .shots img {
-  max-width: 240px; max-height: 200px; border-radius: 10px;
-  border: 1px solid var(--border); display: block;
+  max-width: 280px; max-height: 240px; width: auto; height: auto;
+  border-radius: 12px; border: 1px solid var(--border);
+  box-shadow: 0 2px 10px rgba(24,32,58,.10);
+  display: block; cursor: zoom-in; object-fit: cover;
+  transition: transform .14s ease, box-shadow .14s ease;
+}
+.msg .shots img:hover { transform: translateY(-1px) scale(1.01); box-shadow: 0 6px 18px rgba(24,32,58,.16); }
+
+/* 图片灯箱 */
+#lightbox {
+  position: fixed; inset: 0; z-index: 90; background: rgba(12,16,24,.82);
+  display: flex; align-items: center; justify-content: center; padding: 30px;
+  cursor: zoom-out; backdrop-filter: blur(4px);
+}
+#lightbox img { max-width: 92vw; max-height: 88vh; border-radius: 12px; box-shadow: 0 24px 70px rgba(0,0,0,.5); }
+#lightbox .hint { position: absolute; bottom: 18px; color: rgba(255,255,255,.75); font-size: 12.5px; }
+
+/* 拖拽提示 */
+#dropHint {
+  position: fixed; inset: 0; z-index: 88; pointer-events: none;
+  border: 3px dashed var(--accent); border-radius: 14px;
+  background: rgba(91,124,250,.08);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 17px; font-weight: 650; color: var(--accent);
 }
 
 /* ---------- 弹窗 ---------- */

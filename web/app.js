@@ -355,9 +355,10 @@ function renderStrip() {
 
 attachBtn.addEventListener('click', () => attachInput.click());
 
-attachInput.addEventListener('change', async () => {
-  const files = Array.from(attachInput.files || []).slice(0, 4 - pendingImages.length);
-  attachInput.value = '';
+async function addImageFiles(fileList) {
+  const files = Array.from(fileList || []).filter((f) => f.type.startsWith('image/'))
+    .slice(0, 4 - pendingImages.length);
+  if (!files.length) return;
   for (const f of files) {
     if (f.size > 8 * 1024 * 1024) { alert('图片太大（上限 8 MB）：' + f.name); continue; }
     const data = await new Promise((res) => {
@@ -374,6 +375,58 @@ attachInput.addEventListener('change', async () => {
     pendingImages.push({ url: j.url, name: f.name });
   }
   renderStrip();
+}
+
+attachInput.addEventListener('change', async () => {
+  const files = Array.from(attachInput.files || []);
+  attachInput.value = '';
+  await addImageFiles(files);
+});
+
+// 拖拽到窗口任意位置
+let dragDepth = 0;
+function showDropHint(on) {
+  let h = document.getElementById('dropHint');
+  if (on && !h) {
+    h = document.createElement('div');
+    h.id = 'dropHint';
+    h.textContent = '松手，把图片发给家里';
+    document.body.appendChild(h);
+  } else if (!on && h) {
+    h.remove();
+  }
+}
+document.addEventListener('dragenter', (e) => {
+  if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+  dragDepth++; showDropHint(true);
+});
+document.addEventListener('dragover', (e) => { e.preventDefault(); });
+document.addEventListener('dragleave', (e) => {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) showDropHint(false);
+});
+document.addEventListener('drop', async (e) => {
+  e.preventDefault(); dragDepth = 0; showDropHint(false);
+  await addImageFiles(e.dataTransfer.files);
+});
+
+// 直接粘贴图片（Ctrl+V）
+msgEl.addEventListener('paste', async (e) => {
+  const items = Array.from((e.clipboardData || {}).items || []);
+  const files = items.filter((i) => i.kind === 'file' && i.type.startsWith('image/'))
+    .map((i) => i.getAsFile()).filter(Boolean);
+  if (files.length) { e.preventDefault(); await addImageFiles(files); }
+});
+
+// 点图放大
+document.addEventListener('click', (e) => {
+  const img = e.target.closest('.msg .shots img');
+  if (!img) return;
+  const box = document.createElement('div');
+  box.id = 'lightbox';
+  box.innerHTML = '<img src="' + img.src + '" alt=""><div class="hint">点击任意处关闭</div>';
+  box.addEventListener('click', () => box.remove());
+  document.body.appendChild(box);
 });
 msgEl.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
