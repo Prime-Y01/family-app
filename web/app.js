@@ -111,12 +111,22 @@ function buildSidebar(members) {
     const face = m.avatar
       ? `<img class="avatar" src="${m.avatar}" alt="">`
       : `<span class="avatar avatar-fallback" style="background:${m.color}">${m.emoji}</span>`;
+    const effTxt = (m.effort && m.effort !== 'off') ? ` · 推理${m.effort}` : '';
     el.innerHTML = `${face}
       <div><div class="mname">${esc(m.name)}</div>
-      <div class="mmodel">${esc(m.model)}</div></div>
+      <div class="mmodel sw-model" title="点这里换模型 / 改推理等级">${esc(m.model)}${effTxt} ⇄</div></div>
       <span class="live" id="live-${m.id}"></span>
       <button class="edit-btn" title="编辑这个成员">✎</button>`;
     el.addEventListener('click', () => switchRoom('dm-' + m.id, m.name, m));
+    const swBtn = el.querySelector('.sw-model');
+    if (swBtn) {
+      swBtn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const cfg = await ensureConfig();
+        const full = (cfg.members || []).find((x) => x.id === m.id);
+        openSwitch({ ...m, ...(full || {}) });
+      });
+    }
     const editBtn = el.querySelector('.edit-btn');
     editBtn.addEventListener('click', async (ev) => {
       ev.stopPropagation();
@@ -562,6 +572,17 @@ const modal = document.getElementById('modal');
 const modalTitle = document.getElementById('modalTitle');
 const memberForm = document.getElementById('memberForm');
 const keysForm = document.getElementById('keysForm');
+const switchForm = document.getElementById('switchForm');
+const swEls = {
+  who: document.getElementById('sw_who'),
+  model: document.getElementById('sw_model'),
+  effort: document.getElementById('sw_effort'),
+  fallback: document.getElementById('sw_fallback'),
+  hint: document.getElementById('sw_hint'),
+  refresh: document.getElementById('sw_refresh'),
+  apply: document.getElementById('sw_apply'),
+};
+let swMember = null;
 const fP = {
   preset: document.getElementById('f_preset'), id: document.getElementById('f_id'),
   name: document.getElementById('f_name'), base: document.getElementById('f_base'),
@@ -579,12 +600,92 @@ function openModal(which, member) {
   const isMember = which === 'member';
   document.getElementById('opsForm').classList.add('hidden');
   document.getElementById('tasksForm').classList.add('hidden');
+  document.getElementById('settingsForm').classList.add('hidden');
+  switchForm.classList.add('hidden');
   memberForm.classList.toggle('hidden', !isMember);
-  keysForm.classList.toggle('hidden', isMember);
+  keysForm.classList.toggle('hidden', isMember || which === 'switch');
   modalTitle.textContent = isMember ? (member ? '编辑成员' : '添加成员') : '密钥管理';
   if (isMember) fillMemberForm(member);
-  else renderKeyList();
+  else if (which !== 'switch') renderKeyList();
 }
+
+// ---------- 切换模型 / 推理等级（运行时生效，不用改文件重启）----------
+async function openSwitch(member) {
+  if (!member) return;
+  swMember = member;
+  modal.classList.remove('hidden');
+  memberForm.classList.add('hidden');
+  keysForm.classList.add('hidden');
+  document.getElementById('opsForm').classList.add('hidden');
+  document.getElementById('tasksForm').classList.add('hidden');
+  document.getElementById('settingsForm').classList.add('hidden');
+  switchForm.classList.remove('hidden');
+  modalTitle.textContent = '切换模型';
+  swEls.who.textContent = member.name + ' · 当前 ' + member.model +
+    (member.effort && member.effort !== 'off' ? '（推理 ' + member.effort + '）' : '');
+  swEls.effort.value = member.effort || 'off';
+  swEls.fallback.value = member.fallback || '';
+  swEls.model.innerHTML = '<option>' + esc(member.model) + '</option>';
+  swEls.hint.textContent = '正在拉取可用模型…';
+  await loadModels(false);
+}
+
+async function loadModels(refresh) {
+  if (!swMember) return;
+  swEls.hint.textContent = '正在拉取可用模型…';
+  try {
+    const url = '/api/models?member=' + encodeURIComponent(swMember.id) +
+      (refresh ? '&refresh=1' : '');
+    const r = await fetch(url);
+    const j = await r.json();
+    if (!j.ok) {
+      swEls.hint.textContent = '拉取失败：' + (j.error || '未知原因') +
+        '（可以手动在「编辑成员」里改模型）';
+      return;
+    }
+    const list = j.models || [];
+    swEls.model.innerHTML = list
+      .map((id) => `<option value="${esc(id)}"${id === swMember.model ? ' selected' : ''}>${esc(id)}</option>`)
+      .join('');
+    if (list.indexOf(swMember.model) < 0) {
+      swEls.model.insertAdjacentHTML('afterbegin',
+        `<option value="${esc(swMember.model)}" selected>${esc(swMember.model)}（当前，不在列表里）</option>`);
+    }
+    swEls.hint.textContent = '共 ' + list.length + ' 个模型' +
+      (j.cached ? '（缓存）' : '（刚拉取）') + '，选好后点应用。';
+  } catch (e) {
+    swEls.hint.textContent = '拉取失败：' + e.message;
+  }
+}
+
+swEls.refresh.addEventListener('click', () => loadModels(true));
+swEls.apply.addEventListener('click', async () => {
+  if (!swMember) return;
+  const body = {
+    id: swMember.id,
+    model: swEls.model.value,
+    effort: swEls.effort.value,
+    fallback: swEls.fallback.value,
+  };
+  swEls.apply.disabled = true;
+  try {
+    const r = await fetch('/api/member/switch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const j = await r.json();
+    if (!j.ok) { alert(j.error || '切换失败'); return; }
+    modal.classList.add('hidden');
+    membersRendered = false;
+    membersEl.innerHTML = '';
+    poll();
+  } catch (e) {
+    alert('切换失败：' + e.message);
+  } finally {
+    swEls.apply.disabled = false;
+  }
+});
 
 function fillMemberForm(m) {
   editingId = m ? m.id : null;

@@ -17,6 +17,25 @@ UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
 CURL = shutil.which('curl.exe') or shutil.which('curl')
 
 
+def _get_json(url, key, timeout=20):
+    """GET 一个 JSON（用于拉模型列表）。同样优先走 curl。"""
+    if CURL:
+        args = [CURL, '-s', '--max-time', str(timeout), url,
+                '-H', 'Authorization: Bearer ' + key,
+                '-H', 'Accept: application/json']
+        proc = subprocess.run(args, capture_output=True, timeout=timeout + 10)
+        raw = proc.stdout.decode('utf-8', errors='replace')
+    else:
+        req = urllib.request.Request(url, headers={
+            'Authorization': 'Bearer ' + key, 'Accept': 'application/json'})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode('utf-8', errors='replace')
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RuntimeError((raw or '空响应')[:120])
+
+
 def _post_json(url, payload, key, timeout):
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     if CURL:
@@ -87,9 +106,10 @@ def chat(member, context_text, max_tokens, temperature=0.9, memory=None):
         'temperature': temperature,
         'stream': False,
     }
-    # Grok 支持 reasoning_effort，默认档位太烧，压到 low
-    if member['id'] == 'grok':
-        payload['reasoning_effort'] = 'low'
+    # 推理等级：由成员配置决定（off 表示不发这个参数）
+    _eff = config.member_effort(member)
+    if _eff and _eff != 'off':
+        payload['reasoning_effort'] = _eff
 
     last_err = ''
     for attempt in range(2):
@@ -111,6 +131,7 @@ def chat(member, context_text, max_tokens, temperature=0.9, memory=None):
             except Exception:
                 body = ''
             last_err = 'HTTP %s %s' % (e.code, body[:200])
+            _log_api_error('chat', e.code, body, payload)
             if attempt == 0 and 'reasoning_effort' in payload:
                 payload.pop('reasoning_effort')  # 不支持就裸调重试
                 continue
@@ -130,6 +151,34 @@ def chat(member, context_text, max_tokens, temperature=0.9, memory=None):
     return {'ok': False, 'text': '', 'tokens': 0, 'error': last_err}
 
 
+def _log_api_error(tag, code, body, payload=None):
+    """把上游的 4xx/5xx 原文落到 data/logs/api-errors.log，方便定位。"""
+    try:
+        import os
+        base = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            'data', 'logs')
+        os.makedirs(base, exist_ok=True)
+        rec = {
+            'ts': time.strftime('%Y-%m-%d %H:%M:%S'),
+            'tag': tag,
+            'code': code,
+            'body': (body or '')[:2000],
+        }
+        if payload:
+            msgs = payload.get('messages') or []
+            rec['model'] = payload.get('model')
+            rec['n_messages'] = len(msgs)
+            rec['payload_keys'] = sorted(payload.keys())
+            rec['tail_roles'] = [m.get('role') for m in msgs[-10:]]
+            rec['has_tools'] = bool(payload.get('tools'))
+        with open(os.path.join(base, 'api-errors.log'), 'a',
+                  encoding='utf-8') as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + '\n')
+    except Exception:
+        pass
+
+
 def _post_with_retry(url, payload, key, timeout, attempts=3):
     """5xx / 429 / 连接抖动自动重试；其他 4xx 直接抛。"""
     last = None
@@ -138,6 +187,11 @@ def _post_with_retry(url, payload, key, timeout, attempts=3):
             return _post_json(url, payload, key, timeout)
         except urllib.error.HTTPError as e:
             last = e
+            try:
+                _b = e.read().decode('utf-8', errors='replace')
+            except Exception:
+                _b = ''
+            _log_api_error('retry#%d' % i, e.code, _b, payload)
             retryable = e.code >= 500 or e.code == 429
             if not retryable or i == attempts - 1:
                 raise
@@ -261,10 +315,25 @@ TOOL_SCHEMA = [
         'type': 'function',
         'function': {
             'name': 'web_search',
-            'description': '联网搜索（DuckDuckGo），返回标题和链接',
+            'description': '联网搜索（Bing/搜狗），返回标题和链接',
             'parameters': {
                 'type': 'object',
                 'properties': {'query': {'type': 'string', 'description': '搜索词'}},
+                'required': ['query'],
+            },
+        },
+    },
+    {
+        'type': 'function',
+        'function': {
+            'name': 'shop_search',
+            'description': ('搜商品：给关键词，返回苏宁易购上真实在售的商品标题和链接'
+                            '（京东/淘宝要登录，抓不到；价格需点开链接看）'),
+            'parameters': {
+                'type': 'object',
+                'properties': {
+                    'query': {'type': 'string', 'description': '商品关键词，例如 罗技G304'},
+                },
                 'required': ['query'],
             },
         },
@@ -399,6 +468,9 @@ TOOL_HINT = (
 # 运行时侦测到「带 tools 会 502」的成员，本次进程内降级为纯聊天
 _NO_TOOLS_RUNTIME = set()
 
+# 运行时侦测到「不接受 temperature」的成员（claude-sonnet-5 等已弃用该参数）
+_NO_TEMP_RUNTIME = set()
+
 
 def chat_tools(member, context_text, max_tokens, gateway,
                temperature=0.9, max_rounds=6, memory=None, board=None,
@@ -481,11 +553,15 @@ def _chat_tools_once(member, context_text, max_tokens, gateway,
             'tools': tools,
             'tool_choice': 'auto',
             'max_tokens': max_tokens,
-            'temperature': temperature,
             'stream': False,
         }
-        if member['id'] == 'grok':
-            payload['reasoning_effort'] = 'low'
+        # 已知不吃 temperature 的模型就别再发，省掉一次必然 400 的往返
+        if member['id'] not in _NO_TEMP_RUNTIME \
+                and member.get('provider') != 'enderclaude':
+            payload['temperature'] = temperature
+        _eff = config.member_effort(member)
+        if _eff and _eff != 'off':
+            payload['reasoning_effort'] = _eff
         try:
             resp = _post_with_retry(url, payload, key,
                                     settings.get('timeout_seconds', 120))
@@ -495,6 +571,7 @@ def _chat_tools_once(member, context_text, max_tokens, gateway,
                 body = e.read().decode('utf-8', errors='replace')[:200]
             except Exception:
                 pass
+            _log_api_error('tools:' + str(member.get('id')), e.code, body, payload)
             # 带 tools 被 5xx 拒 → 该成员本进程内降级为纯聊天
             if e.code >= 500 and 'tools' in payload:
                 _NO_TOOLS_RUNTIME.add(member['id'])
@@ -512,11 +589,16 @@ def _chat_tools_once(member, context_text, max_tokens, gateway,
                 return {'ok': True,
                         'text': (j2['choices'][0]['message'].get('content') or '').strip(),
                         'tokens': tokens, 'events': events, 'error': ''}
-            if 'temperature' in body.lower() and 'temperature' in payload:
+            # 400 时先去掉 temperature 重试：claude-sonnet-5 这类模型已弃用该参数，
+            # 但中转站有时返回空 body，所以不能只靠 body 里有没有 "temperature" 来判断
+            if 'temperature' in payload and (
+                    e.code == 400 or 'temperature' in body.lower()):
                 payload.pop('temperature', None)
                 try:
                     resp = _post_json(url, payload, key,
                                       settings.get('timeout_seconds', 120))
+                    # 去掉就能成功 → 记住，之后不再发这个参数
+                    _NO_TEMP_RUNTIME.add(member['id'])
                 except Exception as e2:
                     return {'ok': False, 'text': '', 'tokens': tokens,
                             'events': events, 'error': str(e2)[:200]}

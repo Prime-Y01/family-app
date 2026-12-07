@@ -8,6 +8,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>FamilyShell</AssemblyName>
     <RootNamespace>FamilyShell</RootNamespace>
+    <ApplicationIcon>..\assets\icon\family.ico</ApplicationIcon>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>zh-Hans;en</SatelliteResourceLanguages>
     <NoWarn>CA1416</NoWarn>

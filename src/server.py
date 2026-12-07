@@ -33,6 +33,8 @@ def reload_members():
     gateway = acl_mod.Gateway()      # 权限目录、命令开关都可能变了
     return MEMBERS
 
+_MODELS_CACHE = {}      # member id -> {'ts': 抓取时间, 'models': [模型名]}
+
 _ROOMS = {}
 
 
@@ -86,7 +88,7 @@ def _budget(entries, budget=None):
     return list(reversed(out)), False
 
 
-def _context(entries, header=''):
+def _context(entries, header='', brief=True):
     entries, cut = _budget(entries)
     lines = []
     for e in entries:
@@ -102,7 +104,11 @@ def _context(entries, header=''):
     ctx += '\n'.join(lines) + '\n\n'
     if header:
         ctx += header + '\n'
-    ctx += '现在轮到你发言。第一人称、口语，150 字以内，别复读。'
+    if brief:
+        ctx += '现在轮到你发言。第一人称、口语，150 字以内，别复读。'
+    else:
+        ctx += ('现在轮到你发言。主人问的是需要展开的问题：'
+                '把结构讲清楚（可以分点、给步骤、给对比），500–900 字，别复读。')
     return ctx
 
 
@@ -160,14 +166,39 @@ def _friendly_error(err):
     return err[:80]
 
 
+# 需要展开的问题，给更大的输出预算；闲聊维持小预算，省 token
+_BIG_WORDS = (
+    '方案', '对比', '分析', '教程', '步骤', '计划', '评估', '推荐', '比较',
+    '详细', '原理', '总结', '梳理', '为什么', '怎么', '如何', '帮我',
+    '设计', '排查', '重构', '写一份', '写个', '值不值', '优缺点',
+)
+
+
+def _needs_detail(entries):
+    """看最近一条主人发言，判断要不要展开回答。"""
+    for e in reversed(entries or []):
+        if e.get('role') != 'human':
+            continue
+        t = (e.get('text') or '').strip()
+        if not t:
+            return False
+        if len(t) >= 60:
+            return True
+        return any(k in t for k in _BIG_WORDS)
+    return False
+
+
 def _reply(member, entries, header='', room_name='living', images=None):
     settings = SETTINGS
     t0 = time.time()
+    detail = _needs_detail(entries)
+    base = config.member_max_tokens(member, settings)
+    budget = max(base, 2000) if detail else base
     try:
         res = adapters.chat_tools(
             member,
-            _context(entries, header),
-            config.member_max_tokens(member, settings),
+            _context(entries, header, brief=not detail),
+            budget,
             gateway,
             temperature=settings.get('temperature', 0.9),
             memory=config.load_memory_for(member['id'], room_name),
@@ -499,6 +530,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parsed.path == '/api/tasks':
             self._json({'tasks': board.all(), 'open': board.open_count()})
+            return
+        if parsed.path == '/api/models':
+            mid = (query.get('member') or [''])[0]
+            refresh = (query.get('refresh') or ['0'])[0] in ('1', 'true')
+            self._json(self._models(mid, refresh))
             return
         self._json({'error': 'not found'}, 404)
 
@@ -1045,7 +1081,71 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self._json({'ok': True, 'env': env})
             return
+        if self.path == '/api/member/switch':
+            self._json(self._switch_member(data))
+            return
         self._json({'error': 'not found'}, 404)
+
+    def _models(self, mid, refresh=False):
+        """列出某成员可用的模型：直接问它的 base_url，缓存 10 分钟。"""
+        hit = next((m for m in MEMBERS if m['id'] == mid), None)
+        if not hit:
+            return {'ok': False, 'error': '没有这个成员：%s' % mid}
+        global _MODELS_CACHE
+        now = time.time()
+        cache = _MODELS_CACHE.get(mid)
+        if cache and not refresh and now - cache['ts'] < 600:
+            return {'ok': True, 'models': cache['models'],
+                    'current': hit['model'], 'cached': True,
+                    'ts': int(cache['ts'])}
+        base = (hit.get('base_url') or '').rstrip('/')
+        key = config.load_credential(hit.get('key_env') or '')
+        if not key:
+            return {'ok': False,
+                    'error': '没有 %s 的 key' % (hit.get('key_env') or '?')}
+        ids = []
+        err = ''
+        for url in (base + '/models', base + '/v1/models'):
+            try:
+                resp = adapters._get_json(url, key, 20)
+                for item in (resp.get('data') or []):
+                    mid2 = item.get('id')
+                    if mid2 and mid2 not in ids:
+                        ids.append(mid2)
+                if ids:
+                    break
+            except Exception as e:  # noqa: BLE001
+                err = str(e)[:120]
+        if not ids:
+            return {'ok': False, 'error': '取不到模型列表：%s' % (err or '空响应'),
+                    'current': hit['model']}
+        ids.sort()
+        _MODELS_CACHE[mid] = {'ts': now, 'models': ids}
+        return {'ok': True, 'models': ids, 'current': hit['model'],
+                'cached': False, 'ts': int(now)}
+
+    def _switch_member(self, data):
+        """运行时切换模型 / 推理等级，立即生效并落盘。"""
+        mid = (data.get('id') or '').strip()
+        if not mid:
+            return {'ok': False, 'error': '缺 id'}
+        fields = {}
+        for key in ('model', 'effort', 'fallback'):
+            if key in data:
+                fields[key] = data.get(key) or ''
+        if not fields:
+            return {'ok': False, 'error': '没有要改的字段'}
+        member, err = config.update_member_fields(mid, **fields)
+        if err:
+            return {'ok': False, 'error': err}
+        reload_members()
+        return {'ok': True,
+                'member': {'id': member['id'], 'name': member['name'],
+                           'model': member['model'],
+                           'effort': config.member_effort(member),
+                           'fallback': member.get('fallback', '')},
+                'effort_levels': list(config.EFFORT_LEVELS),
+                'effort_labels': config.EFFORT_LABELS}
 
     def _save_member(self, data):
         mid = (data.get('id') or '').strip().lower()
@@ -1088,6 +1188,7 @@ class Handler(BaseHTTPRequestHandler):
             'room': room_name,
             'members': [
                 {'id': m['id'], 'name': m['name'], 'model': m['model'],
+                 'effort': config.member_effort(m),
                  'color': m.get('color', '#888'), 'emoji': m.get('emoji', ''),
                  'alias': m.get('alias'), 'avatar': avatar_of(m['id'])}
                 for m in MEMBERS

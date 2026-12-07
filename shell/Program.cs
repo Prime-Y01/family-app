@@ -25,6 +25,10 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
+        // single-instance：已有窗口在跑就直接退出，避免两个实例抢 8760 端口
+        using var mutex = new System.Threading.Mutex(true,
+            "FamilyShell_SingleInstance", out bool isFirst);
+        if (!isFirst) return;
         Log("Main 进入");
         var crashLog = Path.Combine(AppContext.BaseDirectory, "shell-error.log");
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
@@ -73,11 +77,14 @@ internal static class Program
 
     internal static string FindPython(string root)
     {
-        // 1) 包内自带
         var bundled = Path.Combine(root, "python", "python.exe");
         if (File.Exists(bundled)) return bundled;
 
-        // 2) PATH 里的 python
+        var local = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            @".dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe");
+        if (File.Exists(local)) return local;
+
         foreach (var name in new[] { "python.exe", "python3.exe" })
         {
             var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";

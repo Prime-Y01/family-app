@@ -142,6 +142,14 @@ class Gateway:
         if ext and ext not in TEXT_EXT:
             self.audit(member, 'read_file', p, 'denied', '非文本扩展名 ' + ext)
             return '拒绝：%s 不是文本文件（%s）' % (path, ext)
+
+        # 第一道：文件名像密钥/隐私，直接不读
+        why_name = _secret_by_name(p)
+        if why_name:
+            self.audit(member, 'read_file', p, 'denied', why_name)
+            return ('拒绝：%s 看起来是密钥或隐私文件（%s）。'
+                    '按主人要求，这类内容不读取。' % (path, why_name))
+
         size = os.path.getsize(p)
         with open(p, 'rb') as f:
             raw = f.read(MAX_FILE_BYTES)
@@ -149,6 +157,14 @@ class Gateway:
             self.audit(member, 'read_file', p, 'denied', 'binary')
             return '拒绝：%s 看起来是二进制文件' % path
         text = raw.decode('utf-8', errors='replace')
+
+        # 第二道：内容里有密钥/证件号特征，也不给
+        why_body = _secret_by_content(text)
+        if why_body:
+            self.audit(member, 'read_file', p, 'denied', why_body)
+            return ('拒绝：%s 的内容疑似%s。'
+                    '按主人要求，这类内容不读取。' % (path, why_body))
+
         trunc = '（内容过大，只读到前 %d KB）\n' % (MAX_FILE_BYTES // 1024) \
             if size > MAX_FILE_BYTES else ''
         self.audit(member, 'read_file', p, 'ok', '%d bytes' % size)
@@ -164,9 +180,14 @@ class Gateway:
             self.audit(member, 'list_dir', p, 'missing')
             return '目录不存在：%s' % path
         items = []
+        hidden = 0
         try:
             for name in sorted(os.listdir(p)):
                 full = os.path.join(p, name)
+                # 疑似密钥/隐私的文件名不列出来
+                if not os.path.isdir(full) and _secret_by_name(full):
+                    hidden += 1
+                    continue
                 if os.path.isdir(full):
                     items.append(name + '/')
                 else:
@@ -180,6 +201,8 @@ class Gateway:
         except OSError as e:
             self.audit(member, 'list_dir', p, 'error', str(e))
             return '读取目录失败：%s' % e
+        if hidden:
+            items.append('...（另有 %d 个疑似密钥/隐私文件，已隐藏）' % hidden)
         self.audit(member, 'list_dir', p, 'ok', '%d 项' % len(items))
         return '目录 %s：\n%s' % (path, '\n'.join(items))
 
@@ -190,7 +213,7 @@ class Gateway:
             return '拒绝：%s（%s）' % (path, why)
         if not pattern or len(pattern) > 200:
             return '拒绝：搜索词为空或过长'
-        hits, scanned = [], 0
+        hits, scanned, skipped = [], 0, 0
         for root, dirs, files in os.walk(p):
             if _norm(root) in [d for d in self.deny]:
                 dirs[:] = []
@@ -201,29 +224,41 @@ class Gateway:
                 if os.path.splitext(fn)[1].lower() not in TEXT_EXT:
                     continue
                 full = os.path.join(root, fn)
+                # 疑似密钥/隐私的文件名，直接跳过（不扫、不回显行号）
+                if _secret_by_name(full):
+                    skipped += 1
+                    continue
                 scanned += 1
                 if scanned > MAX_SEARCH_FILES:
                     hits.append('...（扫描文件数达上限 %d，已截断）' % MAX_SEARCH_FILES)
                     break
                 try:
                     with open(full, encoding='utf-8', errors='replace') as f:
-                        for i, line in enumerate(f, 1):
-                            if pattern in line:
-                                rel = os.path.relpath(full, p)
-                                hits.append('%s:%d: %s' % (rel, i, line.strip()[:160]))
-                                if len(hits) >= 40:
-                                    break
+                        body = f.read(MAX_FILE_BYTES)
                 except OSError:
                     continue
+                # 内容里带密钥/证件号特征的文件也不扫
+                if _secret_by_content(body):
+                    skipped += 1
+                    continue
+                for i, line in enumerate(body.splitlines(), 1):
+                    if pattern in line:
+                        rel = os.path.relpath(full, p)
+                        hits.append('%s:%d: %s' % (rel, i, line.strip()[:160]))
+                        if len(hits) >= 40:
+                            break
                 if len(hits) >= 40:
                     break
             if len(hits) >= 40 or scanned > MAX_SEARCH_FILES:
                 break
         self.audit(member, 'search_code', p, 'ok',
-                   'pattern=%s hits=%d scanned=%d' % (pattern, len(hits), scanned))
+                   'pattern=%s hits=%d scanned=%d skipped=%d'
+                   % (pattern, len(hits), scanned, skipped))
+        tail = ('\n（另有 %d 个疑似密钥/隐私文件被跳过）' % skipped) if skipped else ''
         if not hits:
-            return '没有命中（扫描了 %d 个文件）' % scanned
-        return '命中 %d 条：\n%s' % (len(hits), '\n'.join(hits))
+            return '没有命中（扫描了 %d 个文件）%s' % (scanned, tail)
+        return '命中 %d 条（扫描 %d 个文件）：\n%s%s' % (
+            len(hits), scanned, '\n'.join(hits), tail)
 
     # 明显危险或与"验证代码"无关的命令
     SHELL_DENY = (
@@ -257,6 +292,14 @@ class Gateway:
         work = self.write_roots_raw[0] if self.write_roots_raw else None
         if not work or not os.path.isdir(work):
             return '拒绝：没有可用的工作目录'
+        # 命令里出现的绝对路径必须落在授权范围内，否则等于绕过读/写白名单
+        bad_path = _cmd_path_violation(cmd, self.read_roots, self.write_roots,
+                                       self.deny)
+        if bad_path:
+            self.audit(member, 'run_command', cmd[:80], 'denied',
+                       'path outside roots: %s' % bad_path[:80])
+            return ('拒绝执行：命令里的路径「%s」不在授权范围内。'
+                    'shell 不能用来绕过文件权限。' % bad_path)
         try:
             proc = subprocess.run(
                 cmd, shell=True, cwd=work, timeout=self.shell_timeout,
@@ -329,6 +372,8 @@ class Gateway:
                 out = self.fetch_url(member, args.get('url', ''))
             elif name == 'web_search':
                 out = self.web_search(member, args.get('query', ''))
+            elif name == 'shop_search':
+                out = self.shop_search(member, args.get('query', ''))
             elif name == 'read_image':
                 data_url, note = self.read_image(member, args.get('path', ''))
                 out = note if data_url is None else ('__IMAGE__' + data_url)
@@ -386,10 +431,11 @@ class Gateway:
             except OSError:
                 old = None
             if old is not None:
-                backup = p + '.bak_' + time.strftime('%Y%m%d_%H%M%S')
+                backup = _backup_path(p)
                 try:
                     with open(backup, 'w', encoding='utf-8') as f:
                         f.write(old)
+                    _prune_backups(os.path.dirname(backup), os.path.basename(p))
                 except OSError as e:
                     self.audit(member, 'write_file', p, 'error', 'backup: %s' % e)
                     return '拒绝：原文件备份失败（%s），不敢覆盖' % e
@@ -432,12 +478,20 @@ class Gateway:
             self.audit(member, 'apply_patch', p, 'denied', 'old_text x%d' % n)
             return '拒绝：这段原文在文件里出现 %d 次，加长到唯一片段再试' % n
         new_src = src.replace(old_text, new_text, 1)
-        backup = p + '.bak_' + time.strftime('%Y%m%d_%H%M%S')
+        # 备份统一放进目标目录下的 .bak\ 子目录，别把主目录塞满
+        bakdir = os.path.join(os.path.dirname(p), '.bak')
+        try:
+            os.makedirs(bakdir, exist_ok=True)
+        except OSError:
+            bakdir = os.path.dirname(p)
+        backup = _backup_path(p)
+        bakdir = os.path.dirname(backup)
         try:
             with open(backup, 'w', encoding='utf-8') as f:
                 f.write(src)
             with open(p, 'w', encoding='utf-8', newline='\n') as f:
                 f.write(new_src)
+            _prune_backups(os.path.dirname(backup), os.path.basename(p))
         except OSError as e:
             self.audit(member, 'apply_patch', p, 'error', str(e))
             return '写入失败：%s' % e
@@ -503,6 +557,37 @@ class Gateway:
         self.audit(member, 'read_image', p, 'ok', '%d bytes' % size)
         return data_url, '图片已读取：%s（%d KB）' % (path, size // 1024)
 
+    def shop_search(self, member, query):
+        """搜商品：抓苏宁易购搜索结果页（标题 + 链接）。
+        京东/淘宝的搜索页在未登录时会跳登录/验证，抓不到；苏宁能拿到真实在售商品。
+        价格由 JS 接口下发，静态页没有，所以只返回标题和链接，让主人点开看价。
+        """
+        if not self._net_allowed():
+            self.audit(member, 'shop_search', query, 'denied', 'net disabled')
+            return '拒绝：联网功能已关闭'
+        query = (query or '').strip()
+        if not query or len(query) > 60:
+            return '拒绝：关键词为空或过长'
+
+        from urllib.parse import quote
+        url = 'https://search.suning.com/' + quote(query) + '/'
+        try:
+            html = _curl_get(url, timeout=25, limit=1500 * 1024)
+        except Exception as e:
+            self.audit(member, 'shop_search', query, 'error', str(e)[:120])
+            return '搜商品失败：%s' % e
+
+        hits = _parse_suning(html)
+        self.audit(member, 'shop_search', query,
+                   'ok' if hits else 'empty', '%d 条' % len(hits))
+        if not hits:
+            return ('没搜到「%s」的商品（苏宁页面结构可能变了）。'
+                    '可以换个更通用的关键词再试。' % query)
+        lines = ['%d. %s\n   %s' % (i + 1, t, u)
+                 for i, (t, u) in enumerate(hits)]
+        return ('苏宁易购「%s」在售商品（价格要点开链接看，静态页拿不到）：\n%s'
+                % (query, '\n'.join(lines)))
+
     def web_search(self, member, query):
         if not self._net_allowed():
             self.audit(member, 'web_search', query, 'denied', 'net disabled')
@@ -510,19 +595,36 @@ class Gateway:
         query = (query or '').strip()
         if not query or len(query) > 120:
             return '拒绝：搜索词为空或过长'
-        try:
-            from urllib.parse import quote
-            url = 'https://html.duckduckgo.com/html/?q=' + quote(query)
-            html = _curl_get(url, timeout=25, limit=400 * 1024)
-        except Exception as e:
-            self.audit(member, 'web_search', query, 'error', str(e)[:120])
-            return '搜索失败：%s' % e
-        hits = _parse_ddg(html)
-        self.audit(member, 'web_search', query, 'ok', '%d 条' % len(hits))
-        if not hits:
-            return '没有搜到结果（或页面结构变了）'
-        lines = ['%d. %s\n   %s' % (i + 1, t, u) for i, (t, u) in enumerate(hits)]
-        return '搜索「%s」结果：\n%s' % (query, '\n'.join(lines))
+
+        from urllib.parse import quote
+        q = quote(query)
+        # 这台机器直连不上 DuckDuckGo，所以先走国内可达的引擎，DDG 留作兜底
+        engines = (
+            ('Bing', 'https://cn.bing.com/search?q=' + q + '&setlang=zh-CN',
+             _parse_bing),
+            ('搜狗', 'https://www.sogou.com/web?query=' + q, _parse_sogou),
+            ('DuckDuckGo', 'https://html.duckduckgo.com/html/?q=' + q, _parse_ddg),
+        )
+        tried = []
+        for name, url, parser in engines:
+            try:
+                html = _curl_get(url, timeout=20, limit=600 * 1024)
+            except Exception as e:
+                tried.append('%s 连接失败' % name)
+                continue
+            hits = parser(html)
+            if hits:
+                self.audit(member, 'web_search', query, 'ok',
+                           '%s %d 条' % (name, len(hits)))
+                lines = ['%d. %s\n   %s' % (i + 1, t, u)
+                         for i, (t, u) in enumerate(hits)]
+                return '搜索「%s」结果（来源 %s）：\n%s' % (
+                    query, name, '\n'.join(lines))
+            tried.append('%s 无结果' % name)
+
+        self.audit(member, 'web_search', query, 'error',
+                   '; '.join(tried)[:160])
+        return '搜索失败：' + '；'.join(tried)
 
 
 # ---------------- 辅助 ----------------
@@ -577,6 +679,168 @@ def _curl_get(url, timeout=25, limit=400 * 1024):
     return raw.decode('utf-8', errors='replace')
 
 
+# ---------------- 敏感内容识别 ----------------
+# 只挡密钥/账号/身份证这类东西；成人内容不算敏感，照常可读。
+
+_SECRET_NAME_WORDS = (
+    '密码', '密钥', '口令', '私钥', '身份证', '银行卡', '护照', '验证码',
+)
+
+_SECRET_NAME_EXTS = (
+    '.pem', '.pfx', '.p12', '.key', '.keystore', '.kdbx', '.jks', '.ppk',
+    '.ovpn', '.asc', '.gpg',
+)
+
+# 文件名里独立出现这些词（两侧是分隔符或首尾）就当作密钥/凭据
+_SECRET_NAME_RE = None
+
+
+def _secret_name_regex():
+    global _SECRET_NAME_RE
+    if _SECRET_NAME_RE is None:
+        import re as _re
+        words = (r'api[_-]?key|keys?|token|secret|passw(or)?d|pwd|credential'
+                 r'|cookies?|session[_-]?id|auth|private[_-]?key|id_rsa'
+                 r'|id_ed25519|keystore|wallet|mnemonic|access[_-]?key'
+                 r'|secret[_-]?key|client[_-]?secret')
+        _SECRET_NAME_RE = _re.compile(
+            r'(?:^|[^a-z0-9])(' + words + r')(?:[^a-z0-9]|$)', _re.I)
+    return _SECRET_NAME_RE
+
+_SECRET_CONTENT_RES = (
+    (r'-----BEGIN [A-Z ]*PRIVATE KEY-----', '私钥'),
+    (r'\bsk-[A-Za-z0-9_\-]{20,}\b', 'API Key（sk- 开头）'),
+    (r'\bAIza[0-9A-Za-z_\-]{30,}\b', 'Google API Key'),
+    (r'\bgh[pousr]_[A-Za-z0-9]{20,}\b', 'GitHub Token'),
+    (r'\bxox[abprs]-[A-Za-z0-9\-]{10,}\b', 'Slack Token'),
+    (r'\bAKIA[0-9A-Z]{16}\b', 'AWS Access Key'),
+    (r'\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.', 'JWT 令牌'),
+    (r'(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token'
+     r'|password|passwd|client[_-]?secret)\b\s*[:=]\s*["\']?[A-Za-z0-9_\-]{12,}',
+     '配置里的密钥/口令'),
+    (r'(?<![\d.])\d{17}[\dXx](?![\d.])', '身份证号'),
+    (r'(?<![\d.])(?:4\d{12}(?:\d{3})?|5[1-5]\d{14}|62\d{14,17})(?![\d.])',
+     '银行卡号'),
+)
+
+
+def _backup_path(target):
+    """备份文件统一放在目标目录下的 .bak\\ 里，避免把主目录塞满。"""
+    import time as _time
+    folder = os.path.dirname(target) or '.'
+    bakdir = os.path.join(folder, '.bak')
+    try:
+        os.makedirs(bakdir, exist_ok=True)
+    except OSError:
+        bakdir = folder
+    return os.path.join(bakdir,
+                        os.path.basename(target) + '.bak_'
+                        + _time.strftime('%Y%m%d_%H%M%S'))
+
+
+def _prune_backups(bakdir, basename, keep=5):
+    """同一个文件只保留最近 N 份备份。"""
+    try:
+        items = [os.path.join(bakdir, n) for n in os.listdir(bakdir)
+                 if n.startswith(basename + '.bak_')]
+        items.sort(key=lambda x: os.path.getmtime(x), reverse=True)
+        for old in items[keep:]:
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _cmd_path_violation(command, read_roots, write_roots, deny):
+    """检查命令里出现的绝对路径是否都在授权范围内。
+    返回第一个越界路径，或 None。"""
+    import re
+    # 抓 C:\... / D:\... 形式的绝对路径（到空白、引号、分号为止）
+    found = re.findall(r'[A-Za-z]:\\{1,2}[^\s"\'|&;<>]*', command or '')
+    allowed = [p for p in list(read_roots) + list(write_roots) if p]
+    for raw in found:
+        p = raw.replace('\\\\', '\\').rstrip('\\')
+        low = p.lower()
+        if any(low == d.lower() or low.startswith(d.lower() + '\\')
+               for d in deny if d):
+            return p
+        if not any(low == r.lower() or low.startswith(r.lower() + '\\')
+                   for r in allowed):
+            return p
+    return None
+
+
+def _secret_by_name(path):
+    """文件名层面判断：返回原因字符串，或 None。"""
+    import re as _re
+    name = os.path.basename(path or '').lower()
+    if not name:
+        return None
+    if name.endswith(_SECRET_NAME_EXTS):
+        return '扩展名 %s' % os.path.splitext(name)[1]
+    m = _secret_name_regex().search(name)
+    if m:
+        return '文件名含「%s」' % m.group(1)
+    for w in _SECRET_NAME_WORDS:
+        if w in name:
+            return '文件名含「%s」' % w
+    # 高位随机串当文件名（≥24 位字母数字混合），多半是 token
+    if _re.search(r'[a-z0-9_\-]{24,}', name) and _re.search(r'\d', name) \
+            and _re.search(r'[a-z]', name):
+        return '文件名像随机令牌'
+    return None
+
+
+def _luhn_ok(digits):
+    """银行卡 Luhn 校验，用来减少把长数字串误判成卡号。"""
+    if not digits.isdigit() or not (13 <= len(digits) <= 19):
+        return False
+    total, alt = 0, False
+    for ch in reversed(digits):
+        d = ord(ch) - 48
+        if alt:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+        alt = not alt
+    return total % 10 == 0
+
+
+def _secret_by_content(text):
+    """内容层面判断：返回原因字符串，或 None。"""
+    import re as _re
+    if not text:
+        return None
+    head = text[: 200 * 1024]
+    for pat, label in _SECRET_CONTENT_RES:
+        for m in _re.finditer(pat, head):
+            hit = m.group(0)
+            # 卡号要过 Luhn，身份证要过校验位，避免把小数/序号当证件号
+            if label == '银行卡号' and not _luhn_ok(hit):
+                continue
+            if label == '身份证号' and not _id_ok(hit):
+                continue
+            return label
+    return None
+
+
+def _id_ok(s):
+    """18 位身份证校验位判断。"""
+    s = s.strip()
+    if len(s) != 18:
+        return False
+    w = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+    code = '10X98765432'
+    try:
+        total = sum(int(s[i]) * w[i] for i in range(17))
+    except ValueError:
+        return False
+    return code[total % 11] == s[17].upper()
+
+
 def _html_to_text(html):
     import re
     s = re.sub(r'(?is)<(script|style|noscript)[^>]*>.*?</\1>', ' ', html)
@@ -586,6 +850,71 @@ def _html_to_text(html):
     s = re.sub(r'[ \t\r\f\v]+', ' ', s)
     s = re.sub(r'\n\s*\n+', '\n', s)
     return s.strip()
+
+
+def _parse_suning(html):
+    """解析苏宁搜索结果：以价格容器为锚点，取同块内的商品 alt 名和链接。
+    价格本身由 JS 下发，静态页是空的，所以只返回标题 + 链接。
+    """
+    import re
+    out, seen = [], set()
+    parts = html.split('class="def-price"')
+    for i in range(1, len(parts)):
+        prev = parts[i - 1]
+        alts = re.findall(r'alt="([^"]{6,200})"', prev)
+        links = re.findall(r'//product\.suning\.com/\d+/(\d+)\.html', prev)
+        if not alts or not links:
+            continue
+        sku = links[-1]
+        if sku in seen:
+            continue
+        seen.add(sku)
+        name = _html_to_text(alts[-1]).strip()
+        if not name:
+            continue
+        out.append((name[:90], 'https://product.suning.com/0000000000/%s.html' % sku))
+        if len(out) >= 10:
+            break
+    return out
+
+
+def _parse_bing(html):
+    """解析 Bing 自然结果（cn.bing.com 的 b_algo 块）。"""
+    import re
+    out = []
+    for m in re.finditer(r'<li class="b_algo".*?(?=<li class="b_algo"|</ol>)',
+                         html, re.S):
+        block = m.group(0)
+        a = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                      block, re.S)
+        if not a:
+            continue
+        href = a.group(1)
+        title = _html_to_text(re.sub(r'(?s)<[^>]+>', '', a.group(2)))
+        if not title or not href.startswith('http'):
+            continue
+        out.append((title[:80], href[:150]))
+        if len(out) >= 6:
+            break
+    return out
+
+
+def _parse_sogou(html):
+    """解析搜狗自然结果。"""
+    import re
+    out = []
+    for m in re.finditer(
+            r'<h3[^>]*class="vr-title"[^>]*>.*?<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+            html, re.S):
+        href = m.group(1)
+        title = _html_to_text(re.sub(r'(?s)<[^>]+>', '', m.group(2)))
+        if href.startswith('/'):
+            href = 'https://www.sogou.com' + href
+        if title:
+            out.append((title[:80], href[:150]))
+        if len(out) >= 6:
+            break
+    return out
 
 
 def _parse_ddg(html):

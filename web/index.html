@@ -117,6 +117,31 @@
       </div>
     </div>
 
+    <div class="modal-body hidden" id="switchForm">
+      <div class="dim" style="margin-bottom:8px" id="sw_who">切换模型与推理等级</div>
+      <label>模型
+        <select id="sw_model"></select>
+      </label>
+      <div class="grid2" style="margin-top:10px">
+        <label>推理等级
+          <select id="sw_effort">
+            <option value="off">停用（不发 reasoning_effort）</option>
+            <option value="low">低</option>
+            <option value="medium">中</option>
+            <option value="high">高</option>
+          </select>
+        </label>
+        <label>备用模型（逗号分隔，可空）
+          <input id="sw_fallback" placeholder="model-a,model-b">
+        </label>
+      </div>
+      <div id="sw_hint" class="dim" style="margin-top:8px"></div>
+      <div class="modal-foot">
+        <button id="sw_refresh" class="btn-ghost">↻ 重新拉取模型列表</button>
+        <button id="sw_apply" class="btn-accent">应用（立即生效）</button>
+      </div>
+    </div>
+
     <div class="modal-body hidden" id="settingsForm">
       <div class="ops-h">你自己</div>
       <div class="settings-row">

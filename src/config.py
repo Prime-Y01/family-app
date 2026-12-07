@@ -402,6 +402,49 @@ def delete_member(member_id):
     return len(members)
 
 
+# ---------- 运行时可改：模型 / 推理等级 ----------
+EFFORT_LEVELS = ('off', 'low', 'medium', 'high')
+EFFORT_LABELS = {
+    'off': '停用（不发 reasoning_effort）',
+    'low': '低',
+    'medium': '中',
+    'high': '高',
+}
+# 默认等级：Grok 的默认档太烧 token，压到 low；其余不发
+EFFORT_DEFAULTS = {'grok': 'low'}
+
+
+def member_effort(member):
+    """返回该成员当前推理等级；'off' 表示不发 reasoning_effort。"""
+    raw = (member.get('effort') or '').strip().lower()
+    if raw in EFFORT_LEVELS:
+        return raw
+    return EFFORT_DEFAULTS.get(member.get('id'), 'off')
+
+
+def update_member_fields(member_id, **fields):
+    """只改指定字段（模型 / 推理等级 / 备用模型），其余原样保留。"""
+    data = load_config_file()
+    members = data.get('members') or []
+    for m in members:
+        if m.get('id') != member_id:
+            continue
+        for key in ('model', 'effort', 'fallback'):
+            if key in fields:
+                val = (fields[key] or '').strip()
+                if key == 'effort':
+                    val = val.lower()
+                    if val not in EFFORT_LEVELS:
+                        return None, '推理等级只能是 %s' % ' / '.join(EFFORT_LEVELS)
+                if key == 'model' and not val:
+                    return None, '模型不能为空'
+                m[key] = val
+        save_members(members, data.get('settings') or dict(DEFAULTS))
+        return m, None
+    return None, '找不到成员 %s' % member_id
+
+
+
 def member_max_tokens(member, settings):
     return REASONING_BUDGET.get(member['id'], settings.get('max_tokens', 600))
 
@@ -424,7 +467,8 @@ COMMON_PREFIX = (
     '· 不要像填表格或做汇报：别动辄"① ② ③"、别每句都先"结论："\n'
     '· 报身份也不用背资料，自然地说一句就够（比如"我是 deepseek-flash，'
     '深度求索做的"），除非主人追问细节\n'
-    '· 一次回复控制在 150 字以内，别重复车轱辘话\n'
+    '· 平时闲聊控制在 150 字以内，别重复车轱辘话；但主人明确要方案、对比、'
+    '分析、教程时，就老老实实展开写 500–900 字，把结构讲清楚，别怕长\n'
     '· 可以点名别人、可以反驳、可以直接说"我不知道"\n'
     '· 提到其他成员用名字或模型名，不编造亲属关系\n'
     + '\n【查证规则 · 比"面子"重要】\n'
