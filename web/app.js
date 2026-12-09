@@ -407,6 +407,7 @@ function showDropHint(on) {
   }
 }
 document.addEventListener('dragenter', (e) => {
+  if (document.getElementById('reviewDesk').open) return;
   if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
   dragDepth++; showDropHint(true);
 });
@@ -417,6 +418,7 @@ document.addEventListener('dragleave', (e) => {
 });
 document.addEventListener('drop', async (e) => {
   e.preventDefault(); dragDepth = 0; showDropHint(false);
+  if (document.getElementById('reviewDesk').open) return;
   await addImageFiles(e.dataTransfer.files);
 });
 

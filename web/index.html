@@ -8,6 +8,7 @@
 <link rel="icon" type="image/png" sizes="64x64" href="favicon-64.png">
 <link rel="apple-touch-icon" sizes="180x180" href="apple-touch-icon.png">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="review.css">
 </head>
 <body>
 <aside id="sidebar">
@@ -215,6 +216,7 @@
       <div id="roomFaces" class="faces"></div>
     </div>
     <div class="room-actions">
+      <button id="reviewOpen" class="review-open" type="button"><span aria-hidden="true">✦</span> 多模型评审</button>
       <button id="themeBtn" class="btn-ghost" title="切换深浅色">🌙 深色</button>
       <button id="memBtn" class="btn-ghost hidden">🧠 记忆</button>
       <button id="backBtn" class="btn-ghost hidden">← 返回客厅</button>
@@ -247,6 +249,47 @@
     </div>
   </div>
 </main>
+<dialog id="reviewDesk" aria-labelledby="reviewTitle">
+  <header class="review-hero">
+    <button class="review-close" id="reviewClose" type="button" aria-label="返回聊天" autofocus>✕</button>
+    <div class="review-orbit" aria-hidden="true"><i></i><i></i><i></i><b>✦</b></div>
+    <h1 id="reviewTitle">多模型评审</h1>
+    <p>同一份简报，多份独立意见。</p>
+  </header>
+  <div class="review-workspace">
+    <form id="reviewForm" class="review-panel">
+      <div class="review-section">
+        <h2><label for="reviewBrief">评审简报</label></h2>
+        <textarea id="reviewBrief" rows="7" placeholder="粘贴你的方案或草稿，并写下希望模型重点评审的问题。" aria-describedby="reviewChars" required></textarea>
+        <div id="reviewChars" class="review-note"></div>
+      </div>
+      <fieldset class="review-section review-pick">
+        <legend>选择评审模型</legend>
+        <p id="reviewPickHelp" class="review-note" aria-live="polite">正在读取当前阵容…</p>
+        <div id="reviewChoices" class="review-choices"></div>
+      </fieldset>
+      <footer class="review-submit">
+        <div id="reviewSpend" class="review-note"></div>
+        <button id="reviewGo" class="btn-accent" type="submit" disabled>开始评审 <span aria-hidden="true">→</span></button>
+      </footer>
+    </form>
+    <section class="review-panel review-report" aria-labelledby="reviewResultsTitle">
+      <div class="review-results-head">
+        <h2 id="reviewResultsTitle">评审结果</h2>
+        <span class="review-note" id="reviewUsage"></span>
+      </div>
+      <p id="reviewStatus" role="status" class="review-note"></p>
+      <p id="reviewError" role="alert" class="review-error" hidden></p>
+      <div id="reviewEmpty" class="review-empty"><span aria-hidden="true">✧</span><p>开始评审后，模型的意见会在这里陆续出现。</p></div>
+      <div id="reviewRun" hidden>
+        <progress id="reviewProgress" aria-label="评审完成进度"></progress>
+        <details class="review-source"><summary>查看本轮简报</summary><div id="reviewSource"></div></details>
+        <div class="review-results" id="reviewResults"></div>
+      </div>
+    </section>
+  </div>
+</dialog>
 <script src="app.js"></script>
+<script src="review.js"></script>
 </body>
 </html>

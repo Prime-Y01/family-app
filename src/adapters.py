@@ -151,6 +151,41 @@ def chat(member, context_text, max_tokens, temperature=0.9, memory=None):
     return {'ok': False, 'text': '', 'tokens': 0, 'error': last_err}
 
 
+def review_once(member, system_prompt, brief, max_tokens, timeout):
+    """Send a single isolated review request using the existing provider transport."""
+    key = config.load_credential(member['key_env'])
+    if not key:
+        return {'error': '通道缺少 API Key'}
+    payload = {
+        'model': member['model'],
+        'messages': [
+            {'role': 'system', 'content': system_prompt},
+            {'role': 'user', 'content': brief},
+        ],
+        'max_tokens': max_tokens,
+        'stream': False,
+    }
+    try:
+        resp = _post_json(member['base_url'].rstrip('/') + '/chat/completions',
+                          payload, key, timeout)
+        choice = resp['choices'][0]
+        content = choice['message'].get('content')
+        text = content.strip() if isinstance(content, str) else ''
+        tokens = (resp.get('usage') or {}).get('total_tokens')
+        result = {'tokens': tokens if type(tokens) is int and tokens >= 0 else None}
+        if not text:
+            return {**result, 'error': '输出额度用完，未收到正文' if choice.get('finish_reason') == 'length'
+                    else '通道未返回评审正文'}
+        return {**result, 'text': text[:12000],
+                'truncated': choice.get('finish_reason') == 'length' or len(text) > 12000}
+    except urllib.error.HTTPError as exc:
+        return {'error': '通道请求失败（HTTP %s）' % exc.code}
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return {'error': '通道请求超时'}
+    except Exception:
+        return {'error': '通道连接失败或返回格式不兼容'}
+
+
 def _log_api_error(tag, code, body, payload=None):
     """把上游的 4xx/5xx 原文落到 data/logs/api-errors.log，方便定位。"""
     try:

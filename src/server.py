@@ -16,6 +16,7 @@ if _HERE not in sys.path:
 import adapters
 import config
 import room as room_mod
+import reviews
 import acl as acl_mod
 import tasks as tasks_mod
 
@@ -23,6 +24,7 @@ MEMBERS = config.load_members()
 SETTINGS = config.load_settings()
 gateway = acl_mod.Gateway()
 board = tasks_mod.TaskBoard()
+review_desk = reviews.ReviewDesk()
 
 
 def reload_members():
@@ -428,25 +430,52 @@ def _save_avatar(who, data_url):
     return ''
 
 
+def _review_member(member):
+    return {
+        'id': member['id'], 'name': member['name'], 'model': member['model'],
+        'avatar': avatar_of(member['id']), 'emoji': member.get('emoji', ''),
+        'ready': bool(config.load_credential(member.get('key_env'))),
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = 'Family/0.1'
 
     def log_message(self, fmt, *args):
         pass
 
-    def _send(self, code, body, ctype='application/json; charset=utf-8'):
+    def _send(self, code, body, ctype='application/json; charset=utf-8', cors=True):
         if isinstance(body, str):
             body = body.encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        if cors:
+            self.send_header('Access-Control-Allow-Origin', '*')
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, obj, code=200):
-        self._send(code, json.dumps(obj, ensure_ascii=False))
+    def _json(self, obj, code=200, cors=True):
+        self._send(code, json.dumps(obj, ensure_ascii=False), cors=cors)
+
+    def _start_review(self):
+        try:
+            if self.headers.get('Origin') not in (None, 'http://' + self.headers.get('Host', '')):
+                raise reviews.ReviewError('来源不匹配', 403)
+            if self.headers.get_content_type() != 'application/json':
+                raise reviews.ReviewError('需要 JSON 请求', 415)
+            length = int(self.headers.get('Content-Length', 0))
+            if not 0 < length <= reviews.MAX_REQUEST_BYTES:
+                raise reviews.ReviewError('请求体太大或为空', 413)
+            data = json.loads(self.rfile.read(length).decode('utf-8'))
+            run = review_desk.start(data, MEMBERS, _review_member)
+        except reviews.ReviewError as exc:
+            self._json({'ok': False, 'error': str(exc)}, exc.status, cors=False)
+        except (ValueError, UnicodeError):
+            self._json({'ok': False, 'error': '请求格式无效'}, 400, cors=False)
+        else:
+            self._json({'ok': True, 'run': run}, 202, cors=False)
 
     def do_GET(self):
         from urllib.parse import urlparse, parse_qs
@@ -508,6 +537,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == '/api/state' or parsed.path == '/api/state':
             room_name = (query.get('room') or ['living'])[0]
             self._json(self._state(room_name))
+            return
+        if parsed.path == '/api/review':
+            self._json({'ok': True, 'run': review_desk.state()}, cors=False)
+            return
+        if parsed.path == '/api/review/options':
+            self._json({'ok': True, 'models': [_review_member(m) for m in MEMBERS],
+                        'min': reviews.MIN_REVIEWERS, 'max': reviews.MAX_REVIEWERS,
+                        'max_brief': reviews.MAX_BRIEF, 'max_output': reviews.MAX_OUTPUT}, cors=False)
             return
         if parsed.path == '/api/config':
             self._json(self._config())
@@ -903,6 +940,9 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def do_POST(self):
+        if self.path == '/api/review':
+            self._start_review()
+            return
         try:
             n = int(self.headers.get('Content-Length', 0))
             raw = self.rfile.read(n) if n else b'{}'
