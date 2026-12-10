@@ -52,9 +52,309 @@ function esc(s) {
   return d.innerHTML;
 }
 
+/* ---------- 私聊绘图 ---------- */
+const imageTools = document.getElementById('imageTools');
+const imageToggle = document.getElementById('imageToggle');
+const imageForm = document.getElementById('imageForm');
+const imagePrompt = document.getElementById('imagePrompt');
+const imageGenerate = document.getElementById('imageGenerate');
+const imageStatus = document.getElementById('imageStatus');
+const imageCharge = document.getElementById('imageCharge');
+const imageRefPick = document.getElementById('imageRefPick');
+const imageRefInput = document.getElementById('imageRefInput');
+const imageRefPreview = document.getElementById('imageRefPreview');
+const imageRefItem = document.getElementById('imageRefItem');
+const imageRefError = document.getElementById('imageRefError');
+
+// 参考图留在本机：本地校验 → FileReader 读成 data URL → 随描述一起提交。
+const IMAGE_REF_COUNT = 3;
+const IMAGE_REF_MAX = 10 * 1024 * 1024;
+const IMAGE_REF_TOTAL = 20 * 1024 * 1024;
+const IMAGE_REF_TYPES = {'image/png': 'image/png', 'image/jpeg': 'image/jpeg', 'image/webp': 'image/webp'};
+let imageRefSeq = 0;
+
+const imageRooms = new Map();
+function newImageState(provider) {
+  return {provider, open: false, draft: '', refs: [], refError: '',
+    get reading() { return this.refs.some(ref => !ref.dataUrl); },
+    sending: false, running: false, ready: false, error: '', request: null, revision: 0};
+}
+
+function imageSizeText(bytes) {
+  return bytes >= 1024 * 1024
+    ? (bytes / (1024 * 1024)).toFixed(1) + ' MiB'
+    : Math.max(1, Math.round(bytes / 1024)) + ' KiB';
+}
+
+function renderImageRef(state) {
+  const locked = state.sending || state.running;
+  imageRefPick.disabled = locked || state.refs.length >= IMAGE_REF_COUNT;
+  imageRefInput.disabled = imageRefPick.disabled;
+  imageRefPick.textContent = `添加参考图（${state.refs.length}/${IMAGE_REF_COUNT}）`;
+  // 轮询时复用缩略图节点，避免反复解码大图。
+  const rows = state.refs.map((ref, i) => {
+    const row = imageRefPreview.querySelector(`[data-ref-id="${ref.id}"]`) ||
+      imageRefItem.content.firstElementChild.cloneNode(true);
+    row.dataset.refId = ref.id;
+    const img = row.querySelector('img');
+    if (ref.dataUrl && img.hidden) { img.src = ref.dataUrl; img.hidden = false; }
+    const label = `图 ${i + 1} · ${ref.name}`;
+    row.querySelector('.image-ref-meta').textContent = label + ' · ' +
+      (ref.dataUrl ? imageSizeText(ref.size) : '读取中…');
+    const remove = row.querySelector('button');
+    remove.disabled = locked;
+    remove.setAttribute('aria-label', '移除' + label);
+    return row;
+  });
+  if (rows.length !== imageRefPreview.children.length ||
+      rows.some((row, i) => imageRefPreview.children[i] !== row)) {
+    imageRefPreview.replaceChildren(...rows);
+  }
+  imageRefError.classList.toggle('hidden', !state.refError);
+  imageRefError.textContent = state.refError || '';
+}
+
+function renderImageTools() {
+  const state = imageRooms.get(currentRoom);
+  imageTools.hidden = !state?.ready;
+  if (!state) return;
+  imageForm.hidden = !state.open;
+  imageToggle.setAttribute('aria-expanded', String(state.open));
+  if (imagePrompt.value !== state.draft) imagePrompt.value = state.draft;
+  imagePrompt.readOnly = state.sending || state.running;
+  imageGenerate.disabled = !state.ready || state.reading || state.sending ||
+    state.running || !state.draft.trim();
+  imageCharge.textContent = `每次向 ${state.provider} 提交 1 个付费请求，生成 1 张图。` +
+    (state.refs.length ? `按编号发送 ${state.refs.length} 张参考图，输入图片可能增加费用。` : '费用按供应商标准结算。');
+  imageStatus.textContent = state.sending ? '正在提交…'
+    : state.reading ? '正在读取参考图…'
+    : state.running ? '正在绘图…'
+    : state.error;
+  imageStatus.classList.toggle('err',
+    !!state.error && !state.sending && !state.reading && !state.running);
+  renderImageRef(state);
+}
+
+imageToggle.addEventListener('click', () => {
+  const state = imageRooms.get(currentRoom);
+  if (!state) return;
+  state.open = !state.open;
+  renderImageTools();
+  if (state.open) imagePrompt.focus();
+});
+imagePrompt.addEventListener('input', () => {
+  const state = imageRooms.get(currentRoom);
+  if (!state) return;
+  state.draft = imagePrompt.value;
+  state.error = '';
+  renderImageTools();
+});
+
+/* ----- 参考图：选图 / 预览 / 移除 / 粘贴 / 拖入 ----- */
+function imageRefKind(file) {
+  const type = String(file.type || '').toLowerCase();
+  if (IMAGE_REF_TYPES[type]) return type;
+  // 有些来源（截图工具、资源管理器）不给 MIME，只能按扩展名兜底。
+  if (type && type !== 'application/octet-stream') return '';
+  const name = String(file.name || '').toLowerCase();
+  if (/\.png$/.test(name)) return 'image/png';
+  if (/\.jpe?g$/.test(name)) return 'image/jpeg';
+  if (/\.webp$/.test(name)) return 'image/webp';
+  return '';
+}
+
+function addImageRefs(state, files) {
+  if (!files.length || state.sending || state.running) return;
+  let error = '';
+  if (state.refs.length + files.length > IMAGE_REF_COUNT) {
+    error = '最多可添加 3 张参考图，请减少本次选择的数量。';
+  } else {
+    let total = state.refs.reduce((sum, ref) => sum + ref.size, 0);
+    for (const file of files) {
+      if (!imageRefKind(file)) error = '参考图只支持 PNG / JPEG / WebP 格式。';
+      else if (!file.size) error = '参考图是空文件，请重新选择。';
+      else if (file.size > IMAGE_REF_MAX) error = '单张参考图不能超过 10 MiB。';
+      total += file.size;
+      if (error) break;
+    }
+    if (!error && total > IMAGE_REF_TOTAL) error = '参考图合计不能超过 20 MiB。';
+  }
+  state.refError = error;
+  if (error) { renderImageTools(); return; }
+
+  // 先占位再异步读取，同一批和后续批次都按添加顺序发送。
+  for (const file of files) {
+    const ref = {id: ++imageRefSeq, name: file.name || '参考图', size: file.size, dataUrl: ''};
+    state.refs.push(ref);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (!state.refs.includes(ref)) return;
+      ref.dataUrl = reader.result;
+      renderImageTools();
+    };
+    reader.onerror = reader.onabort = () => {
+      if (!state.refs.includes(ref)) return;
+      state.refs = state.refs.filter(item => item !== ref);
+      state.refError = `无法读取「${ref.name}」，请重新添加。`;
+      renderImageTools();
+    };
+    try { reader.readAsDataURL(file.slice(0, file.size, imageRefKind(file))); }
+    catch { reader.onerror(); }
+  }
+  renderImageTools();
+}
+
+imageRefPick.addEventListener('click', () => imageRefInput.click());
+imageRefInput.addEventListener('change', () => {
+  const files = Array.from(imageRefInput.files || []);
+  imageRefInput.value = '';
+  const state = currentImageState();
+  if (state) addImageRefs(state, files);
+});
+imageRefPreview.addEventListener('click', event => {
+  const row = event.target.closest('button')?.closest('[data-ref-id]');
+  const state = currentImageState();
+  if (!row || !state || state.sending || state.running) return;
+  state.refs = state.refs.filter(ref => String(ref.id) !== row.dataset.refId);
+  state.refError = '';
+  renderImageTools();
+});
+
+// 粘贴 / 拖进来的图只在展开的绘图面板里当参考图，不落到普通聊天的附件条。
+function currentImageState() {
+  const state = imageRooms.get(currentRoom);
+  return state && state.open ? state : null;
+}
+
+function imageRefBusyText(state) {
+  return state.sending ? '正在提交，稍后再换参考图。'
+    : state.running ? '正在绘图，稍后再换参考图。' : '';
+}
+
+function routeImageRefEvent(event, files) {
+  const state = currentImageState();
+  if (!state) return false;
+  const images = Array.from(files || []).filter(f => f && (imageRefKind(f) || /^image\//i.test(f.type || '')));
+  if (!images.length) return false;   // 纯文本粘贴、非图片文件：保持原样
+  event.preventDefault();
+  event.stopPropagation();
+  const busy = imageRefBusyText(state);
+  if (busy) {
+    state.refError = busy;
+    renderImageTools();
+    return true;
+  }
+  addImageRefs(state, images);
+  return true;
+}
+
+imageTools.addEventListener('paste', (event) => {
+  routeImageRefEvent(event, Array.from((event.clipboardData || {}).items || [])
+    .filter(item => item.kind === 'file')
+    .map(item => item.getAsFile()).filter(Boolean));
+});
+imageTools.addEventListener('drop', (event) => {
+  const files = Array.from((event.dataTransfer && event.dataTransfer.files) || []);
+  if (!routeImageRefEvent(event, files)) return;
+  dragDepth = 0;
+  showDropHint(false);
+});
+
+function newImageRequestId() {
+  if (crypto.randomUUID) return crypto.randomUUID();
+  // HTTP 局域网访问也能用 getRandomValues 生成 UUID v4。
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-');
+}
+
+async function readImageReply(response) {
+  let text = '';
+  try { text = await response.text(); } catch { return {}; }
+  if (!text) return {};
+  try { return JSON.parse(text); } catch { return {}; }
+}
+
+function imageFailureText(payload, status) {
+  const server = payload && typeof payload.error === 'string' ? payload.error.trim() : '';
+  if (server) return server.slice(0, 400);
+  return '绘图请求失败' + (status ? '（HTTP ' + status + '）' : '') + '，请重试。';
+}
+
+imageForm.addEventListener('submit', async event => {
+  event.preventDefault();
+  const room = currentRoom;
+  const state = imageRooms.get(room);
+  const prompt = state?.draft.trim();
+  if (!state || !prompt || !state.ready || state.sending || state.running || state.reading) return;
+  const images = state.refs.map(ref => ref.dataUrl);
+  // 网络失败后，按实际发送的描述、图片内容及顺序匹配重试。
+  if (!state.request || state.request.prompt !== prompt || state.request.images.length !== images.length ||
+      images.some((url, i) => url !== state.request.images[i])) {
+    state.request = {room, prompt, images, request_id: newImageRequestId()};
+  }
+  const request = state.request;
+  state.sending = true;
+  state.revision++;
+  state.error = '';
+  renderImageTools();
+  const body = {room: request.room, prompt: request.prompt, request_id: request.request_id};
+  if (request.images.length) body.images = request.images;
+  try {
+    const response = await fetch('/api/image', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body),
+    });
+    const result = await readImageReply(response);
+    if (!response.ok || !result.ok) {
+      state.error = imageFailureText(result, response.status);
+    } else {
+      state.running = true;
+      state.open = false;
+      // 服务端已收下这份参考图：清掉预览，下一张不会沿用旧图。
+      state.refs = [];
+      state.refError = '';
+    }
+  } catch {
+    state.error = '未收到提交结果，请查看聊天记录。用相同描述和参考图重试会复用本次请求。';
+  } finally {
+    state.sending = false;
+    state.revision++;
+    if (room === currentRoom) { renderImageTools(); poll(); }
+  }
+});
+
+function updateImageState(state, snapshot) {
+  state.ready = typeof snapshot.image_running === 'boolean';
+  state.running = !!snapshot.image_running;
+  const result = state.request && (snapshot.messages || []).find(m =>
+    m.kind === 'image' && m.role === 'member' && m.request_id === state.request.request_id);
+  if (result) {
+    if (result.ok === false) {
+      // 服务端把失败原因写进结果消息；面板上也显示一份，省得去翻聊天记录。
+      state.error = String(result.text || '').trim().slice(0, 400) || '绘图未完成，请重试。';
+    } else {
+      if (state.draft.trim() === state.request.prompt && (!state.refs.length ||
+          (state.refs.length === state.request.images.length &&
+           state.refs.every((ref, i) => ref.dataUrl === state.request.images[i])))) {
+        state.draft = '';
+        state.refs = [];
+        state.refError = '';
+      }
+      state.error = '';
+    }
+    state.request = null;
+  }
+  renderImageTools();
+}
+
 /* ---------- 房间切换 ---------- */
 function switchRoom(room, label, memberObj) {
   currentRoom = room;
+  roomRevision++;
+  if (imageRooms.has(room)) imageRooms.get(room).ready = false;
+  renderImageTools();
   lastSeq = 0;
   logEl.innerHTML = '';
   if (room === 'living') {
@@ -223,20 +523,36 @@ function render(m) {
   const bodyHtml = bodyText
     ? `<div class="body">${esc(bodyText)}</div>`
     : '<div class="body dim">（这一轮没说出话）</div>';
-  const shotsHtml = (m.images && m.images.length)
-    ? '<div class="shots">' + m.images.map((u) =>
-        `<img src="${esc(u)}" alt="" loading="lazy">`).join('') + '</div>'
-    : '';
-  const bits = [(m.ts || '').slice(5), (m.tokens || 0) + ' tok'];
+  const isDrawing = m.role === 'member' && m.kind === 'image';
+  const bits = [(m.ts || '').slice(5), isDrawing ? m.model : (m.tokens || 0) + ' tok'].filter(Boolean);
+  if (m.kind === 'image' && (m.ref_count || m.ref)) bits.push(`参考图 ${m.ref_count || 1} 张`);
   if (m.ms) bits.push(m.ms + 's');
   if (m.cache) bits.push('缓存 ' + m.cache);
   if (m.note) bits.push(m.note);
   el.innerHTML =
     `<div class="who" style="color:${m.role === 'human' ? '#dbe6ff' : color}">${face}${esc(who)}</div>
      ${toolHtml}
-     ${shotsHtml}
      ${bodyHtml}
      <div class="meta">${esc(bits.join(' · '))}</div>`;
+  if (m.images?.length) {
+    const shots = document.createElement('div');
+    shots.className = 'shots';
+    for (const url of m.images) {
+      const img = document.createElement('img');
+      img.src = url;
+      img.alt = isDrawing ? `${who} 生成的图片` : '聊天图片';
+      img.loading = 'lazy';
+      shots.appendChild(img);
+      if (isDrawing && /^\/uploads\/[\w.-]+\.(?:png|jpe?g|webp)$/i.test(url)) {
+        const save = document.createElement('a');
+        save.href = url;
+        save.download = url.split('/').pop();
+        save.textContent = '保存图片';
+        shots.appendChild(save);
+      }
+    }
+    el.insertBefore(shots, el.querySelector('.body'));
+  }
   logEl.appendChild(el);
   const pbox = document.getElementById('pending');
   if (pbox) logEl.appendChild(pbox);
@@ -264,10 +580,31 @@ function renderPending(names) {
 }
 
 /* ---------- 轮询 ---------- */
+let roomRevision = 0;
+let pollNumber = 0;
+let appliedPoll = 0;
 async function poll() {
+  const revision = roomRevision;
+  const number = ++pollNumber;
+  const imageState = imageRooms.get(currentRoom);
+  const imageRevision = imageState?.revision;
   try {
     const r = await fetch('/api/state?room=' + encodeURIComponent(currentRoom));
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const s = await r.json();
+    if (revision !== roomRevision || number < appliedPoll) return;
+    appliedPoll = number;
+    if (!s.image_model) {
+      imageRooms.delete(currentRoom);
+      renderImageTools();
+    } else if (!imageState || imageState.endpoint !== s.image_model.endpoint) {
+      const state = newImageState(s.image_model.model + '（' + new URL(s.image_model.endpoint).host + '）');
+      state.endpoint = s.image_model.endpoint;
+      imageRooms.set(currentRoom, state);
+      updateImageState(state, s);
+    } else if (!imageState.sending && imageRevision === imageState.revision) {
+      updateImageState(imageState, s);
+    }
     if (s.user) meUser = s.user;
   if (!membersRendered && s.members) buildSidebar(s.members);
   // 支持 #dm-<id> 直接进房（分享链接/截图用）
@@ -306,7 +643,7 @@ async function poll() {
     sendBtn.disabled = busy;
     roastGo.disabled = busy;
   } catch (e) {
-    statusEl.textContent = '连接失败：' + e.message;
+    if (revision === roomRevision && number >= appliedPoll) statusEl.textContent = '连接失败：' + e.message;
   }
 }
 
@@ -689,10 +1026,55 @@ swEls.apply.addEventListener('click', async () => {
   }
 });
 
+const drawing = Object.fromEntries(['Setup', 'Current', 'Choice', 'Consent', 'Import', 'Remove', 'Feedback']
+  .map(name => [name, document.getElementById('drawing' + name)]));
+let editedMember;
+
+function renderDrawingSetup(m) {
+  const choices = m?.image_choices || [];
+  drawing.Setup.hidden = !choices.length;
+  drawing.Feedback.textContent = '';
+  if (!choices.length) return;
+  drawing.Choice.replaceChildren(...choices.map((c, i) => new Option(c.model + ' · ' + new URL(c.endpoint).host, i)));
+  const imported = choices.findIndex(c => c.endpoint === m.image_model?.endpoint);
+  drawing.Choice.selectedIndex = Math.max(0, imported);
+  drawing.Current.textContent = imported < 0 ? '尚未导入绘图模型' : '已导入 ' + drawing.Choice.selectedOptions[0].textContent;
+  drawing.Remove.hidden = !m.image_model;
+  showDrawingConsent();
+}
+function showDrawingConsent() {
+  const c = editedMember.image_choices[drawing.Choice.selectedIndex];
+  drawing.Consent.textContent = `先在侧栏「密钥」保存 ${c.key_env}。导入后，每次点击生成都会使用此密钥，将描述和参考图发送到 ${new URL(c.endpoint).origin}，可能产生费用。`;
+}
+drawing.Choice.addEventListener('change', showDrawingConsent);
+async function saveDrawing(remove) {
+  const m = editedMember;
+  const choice = remove ? null : m.image_choices[drawing.Choice.selectedIndex];
+  drawing.Import.disabled = drawing.Remove.disabled = true;
+  try {
+    const r = await fetch('/api/config/image', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({id: m.id, image_model: choice})});
+    const result = await r.json();
+    if (!result.ok) throw new Error(result.error || '保存失败');
+    m.image_model = choice;
+    if (editedMember === m) renderDrawingSetup(m);
+    await poll();
+  } catch (error) {
+    if (editedMember === m) drawing.Feedback.textContent = error.message;
+  } finally {
+    drawing.Import.disabled = drawing.Remove.disabled = false;
+  }
+}
+drawing.Import.addEventListener('click', () => saveDrawing(false));
+drawing.Remove.addEventListener('click', () => saveDrawing(true));
+
 function fillMemberForm(m) {
+  editedMember = m;
+  renderDrawingSetup(m);
   editingId = m ? m.id : null;
   fP.preset.innerHTML = Object.entries(presets)
     .map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`).join('');
+  if (m) fP.preset.value = presets[m.provider] ? m.provider : 'custom';
   fP.id.value = m ? m.id : '';
   fP.name.value = m ? m.name : '';
   fP.base.value = m ? m.base_url : '';
@@ -730,7 +1112,10 @@ fP.save.addEventListener('click', async () => {
     emoji: fP.emoji.value.trim(), vision: fP.vision.checked,
     api_key: fP.key.value.trim(), preset: fP.preset.value,
   };
-  if (presets[fP.preset.value] && presets[fP.preset.value].key_env) {
+  if (editedMember && fP.preset.value === (presets[editedMember.provider] ? editedMember.provider : 'custom')) {
+    body.provider = editedMember.provider;
+    body.key_env = editedMember.key_env;
+  } else if (presets[fP.preset.value] && presets[fP.preset.value].key_env) {
     body.key_env = presets[fP.preset.value].key_env;
     body.provider = fP.preset.value;
   }

@@ -79,6 +79,15 @@
           <button id="f_clear" class="btn-ghost">清除</button>
         </div>
       </div>
+      <fieldset id="drawingSetup" hidden>
+        <legend>绘图模型</legend>
+        <div id="drawingCurrent" class="dim"></div>
+        <label>模型与服务地址<select id="drawingChoice"></select></label>
+        <p id="drawingConsent" class="dim"></p>
+        <button type="button" id="drawingImport" class="btn-accent">同意并导入绘图模型</button>
+        <button type="button" id="drawingRemove" class="btn-ghost" hidden>移除绘图模型</button>
+        <div id="drawingFeedback" role="status"></div>
+      </fieldset>
       <div class="modal-foot">
         <button id="f_roster" class="btn-ghost">导入示例阵容（6 个）</button>
         <button id="f_delete" class="btn-ghost hidden">删除这个成员</button>
@@ -232,6 +241,36 @@
   <div id="log"></div>
   <div id="composer">
     <div id="composerBox">
+      <section id="imageTools" aria-label="私聊绘图" hidden>
+        <div class="image-toolbar">
+          <button id="imageToggle" type="button" class="btn-ghost" aria-expanded="false" aria-controls="imageForm">绘图</button>
+          <span id="imageStatus" role="status"></span>
+        </div>
+        <form id="imageForm" hidden>
+          <label for="imagePrompt">画面描述</label>
+          <textarea id="imagePrompt" rows="2" maxlength="2000" placeholder="例如，画一只在桂花树下午睡的橘猫" aria-describedby="imageCharge" required></textarea>
+          <div class="image-ref">
+            <div class="image-ref-bar">
+              <button id="imageRefPick" type="button" class="btn-ghost" aria-controls="imageRefInput" aria-describedby="imageRefHint">添加参考图（0/3）</button>
+              <span id="imageRefHint" class="image-ref-hint">参考图可选，可多选、粘贴或拖入面板。最多 3 张 PNG / JPEG / WebP，单张 ≤ 10 MiB，合计 ≤ 20 MiB。</span>
+              <input type="file" id="imageRefInput" accept="image/png,image/jpeg,image/webp" multiple hidden>
+            </div>
+            <ol id="imageRefPreview" aria-label="参考图发送顺序"></ol>
+            <template id="imageRefItem">
+              <li class="image-ref-preview">
+                <img alt="" hidden>
+                <span class="image-ref-meta"></span>
+                <button type="button" class="image-ref-remove">✕</button>
+              </li>
+            </template>
+            <p id="imageRefError" class="image-error hidden" role="alert"></p>
+          </div>
+          <div class="image-toolbar">
+            <small id="imageCharge"></small>
+            <button id="imageGenerate" type="submit" class="btn-accent">生成 1 张图</button>
+          </div>
+        </form>
+      </section>
       <div id="attachStrip" class="hidden"></div>
       <div id="composerRow">
         <div id="emojiWrap">

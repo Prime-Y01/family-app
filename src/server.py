@@ -17,6 +17,7 @@ import adapters
 import config
 import room as room_mod
 import reviews
+import images as image_mod
 import acl as acl_mod
 import tasks as tasks_mod
 
@@ -25,6 +26,7 @@ SETTINGS = config.load_settings()
 gateway = acl_mod.Gateway()
 board = tasks_mod.TaskBoard()
 review_desk = reviews.ReviewDesk()
+image_jobs = image_mod.ImageJobs()
 
 
 def reload_members():
@@ -38,13 +40,15 @@ def reload_members():
 _MODELS_CACHE = {}      # member id -> {'ts': 抓取时间, 'models': [模型名]}
 
 _ROOMS = {}
+_ROOMS_LOCK = threading.Lock()
 
 
 def get_room(name):
     """按名字取房间（客厅 living / 私聊 dm-<成员id>）。"""
-    if name not in _ROOMS:
-        _ROOMS[name] = room_mod.Room(name)
-    return _ROOMS[name]
+    with _ROOMS_LOCK:
+        if name not in _ROOMS:
+            _ROOMS[name] = room_mod.Room(name)
+        return _ROOMS[name]
 
 
 living = get_room('living')
@@ -451,8 +455,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type', ctype)
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
         if cors:
             self.send_header('Access-Control-Allow-Origin', '*')
+        else:
+            self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.end_headers()
         self.wfile.write(body)
 
@@ -487,7 +494,7 @@ class Handler(BaseHTTPRequestHandler):
             ext = name.rsplit('.', 1)[-1].lower() if '.' in name else ''
             if os.path.isfile(p) and ext in AVATAR_CTYPES:
                 with open(p, 'rb') as fh:
-                    self._send(200, fh.read(), AVATAR_CTYPES[ext])
+                    self._send(200, fh.read(), AVATAR_CTYPES[ext], cors=False)
                 return
             self._json({'error': 'not found'}, 404)
             return
@@ -536,7 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == '/api/state' or parsed.path == '/api/state':
             room_name = (query.get('room') or ['living'])[0]
-            self._json(self._state(room_name))
+            self._json(self._state(room_name), cors=not room_name.startswith('dm-'))
             return
         if parsed.path == '/api/review':
             self._json({'ok': True, 'run': review_desk.state()}, cors=False)
@@ -675,6 +682,7 @@ class Handler(BaseHTTPRequestHandler):
             if not m.get('id') or m.get('id') in existing:
                 continue
             member = {k: v for k, v in m.items() if not k.startswith('_')}
+            member.pop('image_model', None)
             config.upsert_member(member)
             added += 1
         reload_members()
@@ -929,6 +937,7 @@ class Handler(BaseHTTPRequestHandler):
         for m in MEMBERS:
             m2 = {k: v for k, v in m.items()}
             m2['key_set'] = bool(config.load_credential(m.get('key_env')))
+            m2['image_choices'] = image_mod.image_choices(m)
             m2['avatar'] = avatar_of(m['id'])
             members.append(m2)
         return {
@@ -939,7 +948,56 @@ class Handler(BaseHTTPRequestHandler):
                          if not str(k).startswith('acl_')},
         }
 
+    def _configure_image(self, data):
+        if not isinstance(data, dict) or set(data) != {'id', 'image_model'}:
+            raise image_mod.ImageError('绘图配置字段无效')
+        member = next((m for m in MEMBERS if m['id'] == data['id']), None)
+        if not member:
+            raise image_mod.ImageError('没有这个成员', 404)
+        updated = dict(member)
+        choice = data['image_model']
+        if choice is None:
+            updated.pop('image_model', None)
+        else:
+            if choice not in image_mod.image_choices(member):
+                raise image_mod.ImageError('该成员不支持这个绘图模型或密钥', 403)
+            if not image_mod.drawing_key(choice['key_env']):
+                raise image_mod.ImageError('请在「密钥」中保存有效的 ' + choice['key_env'])
+            updated['image_model'] = choice
+        config.upsert_member(updated)
+        reload_members()
+
+    def _start_image(self):
+        # Match the desktop listener, including port, to reject DNS rebinding.
+        port = self.server.server_port
+        hosts = {'127.0.0.1:%d' % port, 'localhost:%d' % port}
+        host = self.headers.get('Host', '')
+        try:
+            if host not in hosts or self.headers.get('Origin') != 'http://' + host:
+                raise image_mod.ImageError('仅允许本应用发起绘图', 403)
+            if self.headers.get_content_type() != 'application/json':
+                raise image_mod.ImageError('需要 JSON 请求', 415)
+            length = int(self.headers.get('Content-Length', 0))
+            configuring = self.path == '/api/config/image'
+            if not 0 < length <= (4096 if configuring else image_mod.MAX_REQUEST):
+                raise image_mod.ImageError('绘图请求太大或为空', 413)
+            data = json.loads(self.rfile.read(length).decode('utf-8'))
+            with image_jobs.lock:
+                if configuring:
+                    self._configure_image(data)
+                else:
+                    image_jobs.start(data, MEMBERS, get_room, UPLOADS, _spawn)
+        except image_mod.ImageError as exc:
+            self._json({'ok': False, 'error': str(exc)}, exc.status, cors=False)
+        except (ValueError, RecursionError):
+            self._json({'ok': False, 'error': '请求格式无效'}, 400, cors=False)
+        else:
+            self._json({'ok': True}, 200 if configuring else 202, cors=False)
+
     def do_POST(self):
+        if self.path in ('/api/image', '/api/config/image'):
+            self._start_image()
+            return
         if self.path == '/api/review':
             self._start_review()
             return
@@ -1002,11 +1060,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({'ok': True})
             return
         if self.path == '/api/clear':
-            if JOB['running']:
-                self._json({'ok': False, 'error': '还在进行中，稍等'}, 409)
-                return
             room_name = (data.get('room') or 'living').strip() or 'living'
-            arc = get_room(room_name).clear()
+            with image_jobs.lock:
+                if JOB['running'] or image_jobs.running(room_name):
+                    self._json({'ok': False, 'error': '还在进行中，稍等'}, 409)
+                    return
+                arc = get_room(room_name).clear()
             self._json({'ok': True, 'archived': arc})
             return
         if self.path == '/api/backup':
@@ -1217,13 +1276,23 @@ class Handler(BaseHTTPRequestHandler):
             member['vision'] = True
         if data.get('api_key'):
             config.save_key(member['key_env'], data['api_key'].strip())
+        previous = next((m for m in MEMBERS if m['id'] == mid), {})
+        if previous.get('image_model') in image_mod.image_choices(member):
+            member['image_model'] = previous['image_model']
         created = config.upsert_member(member)
         reload_members()
         return {'ok': True, 'created': created, 'member': member}
 
     def _state(self, room_name='living'):
         room = get_room(room_name)
-        msgs = room.all()[-200:]
+        member = next((m for m in MEMBERS if 'dm-' + m['id'] == room_name), {})
+        route = image_mod.selected_route(member)
+        image_model = None
+        if route and image_mod.drawing_key(image_mod.ROUTES[route][1]):
+            image_model = member['image_model']
+        with image_jobs.lock:
+            image_running = image_jobs.running(room_name)
+            msgs = room.all()[-200:]
         return {
             'room': room_name,
             'members': [
@@ -1235,6 +1304,8 @@ class Handler(BaseHTTPRequestHandler):
             ],
             'messages': msgs,
             'job': JOB.copy(),
+            'image_running': image_running,
+            'image_model': image_model,
             'user': _user_public(),
             'total_tokens': sum(x.get('tokens', 0) for x in msgs),
         }
